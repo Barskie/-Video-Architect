@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "video-architect": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["tsx", "server/mcp-stdio.ts"],
+      "env": {}
+    }
+  }
+}

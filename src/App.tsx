@@ -26,6 +26,8 @@ import {
   History,
   RefreshCw,
   Lock,
+  Film,
+  Eye,
 } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -43,8 +45,11 @@ import {
   type ProductionSettingsInput,
   type SegmentOperation,
   type VideoBlueprint,
+  type VideoBreakdown,
+  type VideoReview,
+  type VideoTask,
 } from './core';
-import { api, getToken, setToken, type BlueprintSummary, type Capabilities } from './api';
+import { api, getToken, setToken, type BlueprintSummary, type Capabilities, type VideoAnalysis } from './api';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -98,7 +103,8 @@ export default function App() {
     wordsPerMinute: 165,
     segmentMinSec: 2,
     segmentMaxSec: 4,
-    hookMaxSec: 3,
+    hookMinSec: 3,
+    hookMaxSec: 5,
     generativeModel: 'veo-3.1',
   });
   const [loading, setLoading] = useState(false);
@@ -109,7 +115,17 @@ export default function App() {
   const [recent, setRecent] = useState<BlueprintSummary[]>([]);
   const [token, setTokenState] = useState(getToken());
   const [showAgents, setShowAgents] = useState(false);
+  const [videoUrl, setVideoUrl] = useState('');
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoTask, setVideoTask] = useState<VideoTask>('plan_edit');
+  const [videoNotes, setVideoNotes] = useState('');
+  const [sampleFps, setSampleFps] = useState(1);
+  const [compareToPlan, setCompareToPlan] = useState(false);
+  const [watching, setWatching] = useState(false);
+  const [analysis, setAnalysis] = useState<Exclude<VideoAnalysis, { task: 'plan_edit' }> | null>(null);
+  const [footageNotes, setFootageNotes] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const videoFileRef = useRef<HTMLInputElement>(null);
   const { copied, copy } = useCopy();
 
   const refresh = async () => {
@@ -149,7 +165,30 @@ export default function App() {
 
   const handleGenerate = () => {
     if (!script.trim()) return;
+    setAnalysis(null);
+    setFootageNotes(null);
     void run(() => api.analyze({ script, title: title.trim() || undefined, mode, settings }), setLoading);
+  };
+
+  const watchVideo = () => {
+    if (!videoUrl.trim() && !videoFile) return;
+    const opts = {
+      task: videoTask,
+      title: title.trim() || undefined,
+      instructions: videoNotes.trim() || undefined,
+      blueprintId: videoTask === 'review_cut' && compareToPlan && blueprint ? blueprint.id : undefined,
+      sampleFps: sampleFps !== 1 ? sampleFps : undefined,
+      settings,
+    };
+    void run(async () => {
+      const result = videoFile ? await api.uploadVideo(videoFile, opts) : await api.analyzeVideoUrl(videoUrl.trim(), opts);
+      if (result.task === 'plan_edit') {
+        setAnalysis(null);
+        setFootageNotes(result.footageSummary || null);
+        return result.blueprint;
+      }
+      setAnalysis(result);
+    }, setWatching);
   };
 
   const edit = (ops: SegmentOperation[]) => {
@@ -350,6 +389,12 @@ export default function App() {
                     <input type="number" min={1} max={30} step={0.5} className={input} value={settings.segmentMaxSec} onChange={(e) => updateSetting('segmentMaxSec', Number(e.target.value) || 4)} />
                   </div>
                 </Field>
+                <Field label="Hook min/max s">
+                  <div className="flex gap-1">
+                    <input type="number" min={1} max={10} step={0.5} className={input} value={settings.hookMinSec} onChange={(e) => updateSetting('hookMinSec', Number(e.target.value) || 3)} />
+                    <input type="number" min={1} max={15} step={0.5} className={input} value={settings.hookMaxSec} onChange={(e) => updateSetting('hookMaxSec', Number(e.target.value) || 5)} />
+                  </div>
+                </Field>
                 <Field label="Planner">
                   <select className={input} value={mode} onChange={(e) => setMode(e.target.value as typeof mode)}>
                     <option value="auto">auto</option>
@@ -382,6 +427,80 @@ export default function App() {
                 {error}
               </div>
             )}
+
+            <section className="space-y-3 pt-6 border-t-2 border-black/10">
+              <div className="flex items-center gap-2">
+                <Film className="w-4 h-4" />
+                <h3 className="text-sm font-black uppercase tracking-widest">Watch a video</h3>
+              </div>
+              <p className="text-[10px] opacity-60 leading-snug">
+                Gemini watches the frames and hears the audio, so it judges more than a transcript can.
+                {caps && !caps.videoUnderstanding && <b className="block text-red-600 pt-1">Needs GEMINI_API_KEY on the server.</b>}
+              </p>
+              <Field label="Task">
+                <select className={input} value={videoTask} onChange={(e) => setVideoTask(e.target.value as VideoTask)}>
+                  <option value="plan_edit">Plan edit: raw footage → rough cut</option>
+                  <option value="review_cut">Review my cut</option>
+                  <option value="breakdown">Break down a reference video</option>
+                </select>
+              </Field>
+              <input
+                value={videoUrl}
+                onChange={(e) => {
+                  setVideoUrl(e.target.value);
+                  if (e.target.value) setVideoFile(null);
+                }}
+                placeholder="YouTube or https video URL"
+                className={input}
+              />
+              <div className="flex items-center gap-2">
+                <button onClick={() => videoFileRef.current?.click()} className="px-2 py-1.5 border-2 border-black bg-white text-[10px] font-black uppercase hover:bg-[#00FF00] flex items-center gap-1">
+                  <Upload className="w-3 h-3" /> Upload file
+                </button>
+                <span className="text-[10px] font-mono truncate opacity-70">{videoFile?.name ?? 'or paste a link'}</span>
+                <input
+                  ref={videoFileRef}
+                  type="file"
+                  accept="video/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] ?? null;
+                    setVideoFile(file);
+                    if (file) setVideoUrl('');
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+              <textarea
+                value={videoNotes}
+                onChange={(e) => setVideoNotes(e.target.value)}
+                rows={2}
+                placeholder="Editor notes (optional): keep under 60s, cut the sponsor read…"
+                className={cn(input, 'font-mono resize-y')}
+              />
+              <div className="flex items-center gap-3">
+                <Field label="Sample fps">
+                  <select className={input} value={sampleFps} onChange={(e) => setSampleFps(Number(e.target.value))}>
+                    {[0.5, 1, 2, 5].map((v) => <option key={v} value={v}>{v} fps{v === 1 ? ' (default)' : v > 1 ? ' (tighter cuts)' : ' (long videos)'}</option>)}
+                  </select>
+                </Field>
+                {videoTask === 'review_cut' && blueprint && (
+                  <label className="flex items-center gap-1 text-[10px] font-bold uppercase pt-4">
+                    <input type="checkbox" checked={compareToPlan} onChange={(e) => setCompareToPlan(e.target.checked)} /> vs. current plan
+                  </label>
+                )}
+              </div>
+              <button
+                onClick={watchVideo}
+                disabled={watching || (!videoUrl.trim() && !videoFile) || (caps ? !caps.videoUnderstanding : false)}
+                className={cn(
+                  'w-full py-3 bg-black text-[#00FF00] border-2 border-black font-black uppercase tracking-widest text-xs flex items-center justify-center gap-2 hover:bg-[#00FF00] hover:text-black transition-colors',
+                  (watching || (!videoUrl.trim() && !videoFile)) && 'opacity-50 cursor-not-allowed',
+                )}
+              >
+                {watching ? <><Loader2 className="w-4 h-4 animate-spin" /> Gemini is watching…</> : <><Eye className="w-4 h-4" /> Watch with Gemini</>}
+              </button>
+            </section>
 
             {blueprint && (
               <section className="space-y-3 pt-6 border-t-2 border-black/10">
@@ -446,7 +565,14 @@ export default function App() {
         {/* Results */}
         <div className="p-4 md:p-8 bg-white overflow-x-auto">
           <AnimatePresence mode="wait">
-            {!blueprint ? (
+            {analysis ? (
+              <motion.div key={`analysis-${analysis.task}`} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="space-y-8">
+                <button onClick={() => setAnalysis(null)} className="px-2 py-1 border-2 border-black text-[10px] font-black uppercase hover:bg-[#00FF00]">
+                  ← {blueprint ? 'Back to blueprint' : 'Close'}
+                </button>
+                {analysis.task === 'review_cut' ? <ReviewPanel review={analysis.review} /> : <BreakdownPanel breakdown={analysis.breakdown} />}
+              </motion.div>
+            ) : !blueprint ? (
               <motion.div
                 key="empty"
                 initial={{ opacity: 0 }}
@@ -467,6 +593,10 @@ export default function App() {
                     setBlueprint(null);
                   });
                 }} />
+
+                {footageNotes && blueprint.source === 'gemini_video' && (
+                  <p className="p-3 border-2 border-black bg-[#EFFFEF] text-xs"><b className="uppercase">Gemini watched the footage:</b> {footageNotes}</p>
+                )}
 
                 {blueprint.qa.length > 0 && <QaPanel blueprint={blueprint} />}
 
@@ -549,6 +679,8 @@ function BlueprintHeader({ blueprint, onCopy, copied, onDelete }: { blueprint: V
           s.aspectRatio,
           s.platform.replace(/_/g, ' '),
           s.generativeModel,
+          `hook ${s.hookMinSec}-${s.hookMaxSec}s`,
+          ...(blueprint.sourceMedia ? [`A-roll: ${blueprint.sourceMedia.name}`] : []),
         ].map((t) => (
           <span key={t} className="px-2 py-1 border-2 border-black text-[10px] font-black uppercase">{t}</span>
         ))}
@@ -663,6 +795,11 @@ function SegmentRow(props: {
           {seg.durationSec}s {seg.durationLocked && <Lock className="w-3 h-3" aria-label="Duration locked" />}
         </div>
         <div className="text-[9px] opacity-40 break-all">{seg.id}</div>
+        {seg.sourceInSec !== null && (
+          <div className="text-[9px] font-black uppercase bg-black text-white px-1 py-0.5 inline-block" title="A-roll source range">
+            SRC {seg.sourceInSec}→{seg.sourceOutSec}s{!seg.broll && ' · on cam'}
+          </div>
+        )}
         <div className="flex gap-1 pt-2 xl:opacity-0 group-hover:opacity-100 transition-opacity">
           <button aria-label="Edit segment" disabled={busy} onClick={() => setEditing((v) => !v)} className="p-1 border-2 border-black bg-white hover:bg-[#00FF00]">
             <Pencil className="w-3 h-3" />
@@ -758,5 +895,87 @@ function EditField({ label: text, value, onChange, rows }: { label: string; valu
       <span className={cn(label, 'opacity-60')}>{text}</span>
       <textarea rows={rows} value={value} onChange={(e) => onChange(e.target.value)} className={cn(input, 'font-mono resize-y')} />
     </label>
+  );
+}
+
+const fmt = (sec: number) => `${Math.floor(sec / 60)}:${(sec % 60).toFixed(1).padStart(4, '0')}`;
+
+function Score({ label: text, value }: { label: string; value: number }) {
+  return (
+    <div className={cn(card, 'p-4 text-center min-w-[110px]')}>
+      <div className="text-4xl font-black">{value}<span className="text-base opacity-40">/10</span></div>
+      <div className={cn(label, 'opacity-60')}>{text}</div>
+    </div>
+  );
+}
+
+function ReviewPanel({ review }: { review: VideoReview }) {
+  const sev = { high: 'bg-red-500 text-white', medium: 'bg-yellow-300', low: 'bg-gray-200' } as const;
+  return (
+    <section className="space-y-6">
+      <div className="inline-block bg-black text-white px-3 py-1 text-[10px] font-black uppercase tracking-[0.2em]">Cut review · Gemini watched it</div>
+      <div className="flex flex-wrap gap-4">
+        <Score label="Overall" value={review.overallScore} />
+        <Score label={`Hook · ends ${fmt(review.hook.endsAtSec)}`} value={review.hook.score} />
+        <div className={cn(card, 'p-4 flex-1 min-w-[220px] text-sm')}>{review.summary}</div>
+      </div>
+      <div className="grid md:grid-cols-2 gap-4 text-xs">
+        <div className={cn(card, 'p-4 space-y-1')}><h4 className={label}>Hook · {review.hook.technique}</h4><p>{review.hook.notes}</p></div>
+        <div className={cn(card, 'p-4 space-y-1')}><h4 className={label}>Pacing · avg shot {review.pacing.averageShotSec}s</h4><p>{review.pacing.notes}</p></div>
+      </div>
+      <div className="space-y-2">
+        <h4 className={label}>Timestamped fixes</h4>
+        {review.issues.map((i, n) => (
+          <div key={n} className="grid grid-cols-[90px_70px_1fr] md:grid-cols-[90px_70px_1fr_1fr] gap-3 items-start border-b-2 border-black/10 pb-2 text-xs">
+            <span className="font-mono font-bold">{fmt(i.atSec)}{i.endSec ? `–${fmt(i.endSec)}` : ''}</span>
+            <span className={cn('text-[9px] font-black uppercase px-1 py-0.5 text-center', sev[i.severity])}>{i.severity}</span>
+            <span><b className="uppercase text-[10px]">{i.category}</b> — {i.note}</span>
+            <span className="col-span-3 md:col-span-1 bg-[#EFFFEF] p-1"><b>Fix:</b> {i.fix}</span>
+          </div>
+        ))}
+      </div>
+      {review.strengths.length > 0 && (
+        <ul className="text-xs space-y-1">{review.strengths.map((s, i) => <li key={i}>✓ {s}</li>)}</ul>
+      )}
+    </section>
+  );
+}
+
+function BreakdownPanel({ breakdown: b }: { breakdown: VideoBreakdown }) {
+  return (
+    <section className="space-y-6">
+      <div className="inline-block bg-black text-white px-3 py-1 text-[10px] font-black uppercase tracking-[0.2em]">Reference breakdown · Gemini watched it</div>
+      <p className="text-lg font-medium">{b.summary}</p>
+      <div className="flex flex-wrap gap-2">
+        {[`${b.durationSec}s`, `${b.shots.length} shots`, `avg shot ${b.averageShotSec}s`, `hook ends ${fmt(b.hook.endsAtSec)}`].map((t) => (
+          <span key={t} className="px-2 py-1 border-2 border-black text-[10px] font-black uppercase">{t}</span>
+        ))}
+      </div>
+      <div className={cn(card, 'p-4 text-xs space-y-1')}>
+        <h4 className={label}>Hook · {b.hook.technique}</h4>
+        <p>{b.hook.whyItWorks}</p>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs border-collapse">
+          <thead><tr className="border-b-4 border-black text-left">{['In', 'Out', 'Shot', "What's on screen", 'Text', 'Audio'].map((h) => <th key={h} className={cn(label, 'py-2 pr-3')}>{h}</th>)}</tr></thead>
+          <tbody>
+            {b.shots.map((s, i) => (
+              <tr key={i} className="border-b-2 border-black/10 align-top">
+                <td className="font-mono py-2 pr-3">{fmt(s.startSec)}</td>
+                <td className="font-mono py-2 pr-3">{fmt(s.endSec)}</td>
+                <td className="py-2 pr-3">{s.shotType}</td>
+                <td className="py-2 pr-3">{s.description}</td>
+                <td className="py-2 pr-3 font-bold">{s.onScreenText}</td>
+                <td className="py-2 pr-3">{s.audio}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="grid md:grid-cols-2 gap-4 text-xs">
+        <div className={cn(card, 'p-4')}><h4 className={label}>Style notes</h4><ul className="list-disc pl-4 pt-2 space-y-1">{b.styleNotes.map((n, i) => <li key={i}>{n}</li>)}</ul></div>
+        <div className={cn(card, 'p-4')}><h4 className={label}>How to replicate</h4><ul className="list-disc pl-4 pt-2 space-y-1">{b.replicationTips.map((n, i) => <li key={i}>{n}</li>)}</ul></div>
+      </div>
+    </section>
   );
 }

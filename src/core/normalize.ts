@@ -11,6 +11,7 @@ import {
   type QaIssue,
   type SegmentDraft,
   type SegmentOperation,
+  type SourceMedia,
   type VideoBlueprint,
 } from "./schema";
 import { buildSearchLinks } from "./searchLinks";
@@ -27,12 +28,16 @@ export interface BuildOptions {
   id?: string;
   revision?: number;
   createdAt?: string;
+  sourceMedia?: SourceMedia;
 }
 
 export function resolveSettings(input?: ProductionSettingsInput | ProductionSettings): ProductionSettings {
   const settings = ProductionSettingsSchema.parse(input ?? {});
   if (settings.segmentMinSec > settings.segmentMaxSec) {
     throw new Error("segmentMinSec cannot be greater than segmentMaxSec");
+  }
+  if (settings.hookMinSec > settings.hookMaxSec) {
+    throw new Error("hookMinSec cannot be greater than hookMaxSec");
   }
   return settings;
 }
@@ -61,7 +66,16 @@ export function buildBlueprint(
   const qa: QaIssue[] = [];
 
   // 1. Desired duration per segment (seconds).
-  const desired = draft.segments.map((seg) => {
+  const desired = draft.segments.map((seg, i) => {
+    if (seg.sourceInSec !== undefined && seg.sourceOutSec !== undefined) {
+      if (seg.sourceOutSec > seg.sourceInSec) return { sec: seg.sourceOutSec - seg.sourceInSec, fixed: true };
+      qa.push({
+        level: "error",
+        segmentId: ids[i],
+        code: "INVALID_SOURCE_RANGE",
+        message: `Segment ${i + 1} has sourceOutSec <= sourceInSec; source range ignored.`,
+      });
+    }
     if (seg.durationSec) return { sec: seg.durationSec, fixed: true };
     const narration = (wordCount(seg.segment) / settings.wordsPerMinute) * 60;
     return { sec: Math.max(settings.segmentMinSec, narration), fixed: false };
@@ -116,20 +130,13 @@ export function buildBlueprint(
 
     const id = ids[index] || `seg_${(index + 1).toString().padStart(3, "0")}`;
     const durationSec = framesToSeconds(durationFrames, rate);
-
-    if (!seg.durationSec && durationSec > settings.segmentMaxSec + 0.05) {
-      qa.push({
-        level: "warning",
-        segmentId: id,
-        code: "SEGMENT_TOO_LONG",
-        message: `Segment ${index + 1} runs ${durationSec}s (max ${settings.segmentMaxSec}s). Split it for a faster visual swap.`,
-      });
-    }
+    const hasSource =
+      seg.sourceInSec !== undefined && seg.sourceOutSec !== undefined && seg.sourceOutSec > seg.sourceInSec;
 
     return {
       id,
       index,
-      isHook: index === 0,
+      isHook: false, // assigned below once the hook window is known
       segment: seg.segment.trim(),
       visualConcept,
       primarySubject,
@@ -150,23 +157,45 @@ export function buildBlueprint(
       startSec: framesToSeconds(startFrame, rate),
       endSec: framesToSeconds(endFrame, rate),
       durationSec,
-      durationLocked: Boolean(seg.durationSec),
+      durationLocked: Boolean(seg.durationSec) || hasSource,
+      sourceInSec: hasSource ? round3(seg.sourceInSec!) : null,
+      sourceOutSec: hasSource ? round3(seg.sourceOutSec!) : null,
+      broll: seg.broll ?? true,
       timestamp: framesToTimecode(startFrame, rate),
       endTimestamp: framesToTimecode(endFrame, rate),
       searchLinks: buildSearchLinks({ stockQuery, primarySubject, memeReference }),
     };
   });
 
-  // 4. Hook + uniqueness checks.
-  const hook = segments[0];
-  if (hook && hook.endSec > settings.hookMaxSec + 0.05) {
+  // 4. Hook window: the opening section lasting hookMinSec–hookMaxSec. It may
+  //    span several quick cuts; every segment inside it is flagged isHook.
+  const TOL = 0.05;
+  let hookEnd = segments.findIndex((s) => s.endSec >= settings.hookMinSec - TOL);
+  if (hookEnd === -1) hookEnd = segments.length - 1;
+  segments.forEach((s, i) => {
+    s.isHook = i <= hookEnd;
+  });
+  const hookLast = segments[hookEnd];
+  if (hookLast && hookLast.endSec > settings.hookMaxSec + TOL) {
     qa.push({
       level: "warning",
-      segmentId: hook.id,
+      segmentId: hookLast.id,
       code: "HOOK_TOO_LONG",
-      message: `Hook ends at ${hook.endSec}s; it should land within ${settings.hookMaxSec}s. Tighten the opening line.`,
+      message: `Hook section ends at ${hookLast.endSec}s; it should land within ${settings.hookMinSec}-${settings.hookMaxSec}s. Tighten the opening line or split it into faster cuts.`,
     });
   }
+  segments.forEach((s, i) => {
+    // Hook shots may run up to hookMaxSec; locked/source-timed shots are deliberate.
+    const limit = s.isHook ? Math.max(settings.segmentMaxSec, settings.hookMaxSec) : settings.segmentMaxSec;
+    if (!s.durationLocked && s.durationSec > limit + TOL) {
+      qa.push({
+        level: "warning",
+        segmentId: s.id,
+        code: "SEGMENT_TOO_LONG",
+        message: `Segment ${i + 1} runs ${s.durationSec}s (max ${limit}s). Split it for a faster visual swap.`,
+      });
+    }
+  });
   const seen = new Set<string>();
   segments.forEach((s) => {
     if (seen.has(s.id)) {
@@ -198,6 +227,7 @@ export function buildBlueprint(
     overallTone: draft.overallTone.trim(),
     script: options.script ?? segments.map((s) => s.segment).join(" "),
     settings,
+    sourceMedia: options.sourceMedia,
     totalFrames: cursor,
     totalDurationSec: framesToSeconds(cursor, rate),
     segments,
@@ -222,7 +252,10 @@ export function segmentToDraft(seg: AssetSegment): DraftWithId {
     negativePrompt: seg.negativePrompt,
     audioVibe: seg.audioVibe,
     sfx: seg.sfx,
-    durationSec: seg.durationLocked ? seg.durationSec : undefined,
+    durationSec: seg.durationLocked && seg.sourceInSec === null ? seg.durationSec : undefined,
+    sourceInSec: seg.sourceInSec ?? undefined,
+    sourceOutSec: seg.sourceOutSec ?? undefined,
+    broll: seg.broll,
   };
 }
 
@@ -232,7 +265,14 @@ export function retimeBlueprint(bp: VideoBlueprint, settingsPatch: ProductionSet
   return buildBlueprint(
     { title: bp.title, overallTone: bp.overallTone, segments: bp.segments.map((s) => segmentToDraft(s)) },
     settings,
-    { source: bp.source, script: bp.script, id: bp.id, revision: bp.revision + 1, createdAt: bp.createdAt },
+    {
+      source: bp.source,
+      script: bp.script,
+      id: bp.id,
+      revision: bp.revision + 1,
+      createdAt: bp.createdAt,
+      sourceMedia: bp.sourceMedia,
+    },
   );
 }
 
@@ -283,12 +323,20 @@ export function applySegmentOperation(bp: VideoBlueprint, operation: SegmentOper
       if (pos <= 0) throw new Error(`atText must occur inside segment ${operation.segmentId} after its first character`);
       const first = text.slice(0, pos).trim();
       const second = text.slice(pos).trim();
-      drafts.splice(i, 1, { ...drafts[i], segment: first, durationSec: undefined }, {
+      const { sourceInSec: inSec, sourceOutSec: outSec } = drafts[i];
+      let mid: number | undefined;
+      if (inSec !== undefined && outSec !== undefined) {
+        const w1 = wordCount(first);
+        const w2 = wordCount(second);
+        mid = round3(inSec + ((outSec - inSec) * w1) / Math.max(1, w1 + w2));
+      }
+      drafts.splice(i, 1, { ...drafts[i], segment: first, durationSec: undefined, sourceOutSec: mid ?? outSec }, {
         ...drafts[i],
         id: nextId(),
         segment: second,
         durationSec: undefined,
         generationPrompt: undefined,
+        sourceInSec: mid ?? inSec,
       });
       break;
     }
@@ -300,6 +348,7 @@ export function applySegmentOperation(bp: VideoBlueprint, operation: SegmentOper
     id: bp.id,
     revision: bp.revision + 1,
     createdAt: bp.createdAt,
+    sourceMedia: bp.sourceMedia,
   });
 }
 
@@ -324,4 +373,8 @@ function capitalize(s: string): string {
 
 function stripUndefined<T extends object>(obj: T): Partial<T> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
 }

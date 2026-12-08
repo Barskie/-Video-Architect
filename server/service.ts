@@ -16,11 +16,20 @@ import {
   type QaIssue,
   type SegmentOperation,
   type VideoBlueprint,
+  type VideoBreakdown,
+  type VideoReview,
+  type VideoTask,
 } from "../src/core";
-import type { Planner } from "./gemini";
+import { LlmError, type Planner } from "./gemini";
+import { VideoInputError, describeSource, type PlanEditResult, type VideoInput } from "./video";
 import { BlueprintStore } from "./store";
 
 export type AnalyzeMode = "auto" | "ai" | "heuristic";
+
+export type VideoAnalysisResult =
+  | { task: "plan_edit"; blueprint: VideoBlueprint; footageSummary: string; removed: PlanEditResult["removed"] }
+  | { task: "review_cut"; review: VideoReview }
+  | { task: "breakdown"; breakdown: VideoBreakdown };
 
 export class ServiceError extends Error {
   constructor(
@@ -40,10 +49,106 @@ export class ArchitectService {
   ) {}
 
   capabilities() {
+    const video = this.planner.available && Boolean(this.planner.watch);
     return {
       aiPlanner: this.planner.available ? { provider: "gemini", model: this.planner.model } : null,
       modes: this.planner.available ? ["auto", "ai", "heuristic"] : ["auto", "heuristic"],
+      videoUnderstanding: video
+        ? { provider: "gemini", model: this.planner.videoModel ?? this.planner.model, tasks: ["plan_edit", "review_cut", "breakdown"] }
+        : null,
+      notes: this.planner.available
+        ? undefined
+        : "GEMINI_API_KEY is not set: AI script planning and all video watching are disabled. Heuristic planning and agent-supplied segments still work.",
     };
+  }
+
+  /**
+   * Gemini watches a video (frames + audio). plan_edit turns raw footage into
+   * a stored rough-cut blueprint with source in/out points; review_cut and
+   * breakdown return structured analysis.
+   */
+  async analyzeVideo(input: {
+    video: VideoInput;
+    task: VideoTask;
+    settings?: ProductionSettingsInput;
+    title?: string;
+    instructions?: string;
+    blueprintId?: string;
+    sampleFps?: number;
+  }): Promise<VideoAnalysisResult> {
+    if (!this.planner.available || !this.planner.watch) {
+      throw new ServiceError(
+        "Video analysis needs GEMINI_API_KEY — Gemini is the model that watches the video. Set it in .env.local (or as a repo/host secret).",
+        503,
+        "AI_UNAVAILABLE",
+      );
+    }
+    const settings = this.settings(input.settings);
+    const blueprintSummary = input.blueprintId
+      ? this.get(input.blueprintId)
+          .segments.map((s) => `${s.startSec}s-${s.endSec}s: "${s.segment}" — visual: ${s.visualConcept}`)
+          .join("\n")
+          .slice(0, 12_000)
+      : undefined;
+
+    let raw: unknown;
+    try {
+      raw = await this.planner.watch(input.video, input.task, settings, {
+        instructions: input.instructions,
+        blueprintSummary,
+        sampleFps: input.sampleFps,
+      });
+    } catch (err) {
+      if (err instanceof VideoInputError) throw new ServiceError(err.message, 400, "INVALID_VIDEO");
+      if (err instanceof LlmError) throw new ServiceError(err.message, 502, "AI_FAILED");
+      throw err;
+    }
+
+    if (input.task === "review_cut") return { task: "review_cut", review: raw as VideoReview };
+    if (input.task === "breakdown") return { task: "breakdown", breakdown: raw as VideoBreakdown };
+
+    const plan = raw as PlanEditResult;
+    const maxOut = plan.sourceDurationSec && plan.sourceDurationSec > 0 ? plan.sourceDurationSec : Infinity;
+    const segments = plan.segments
+      .map((s) => ({ ...s, sourceOutSec: Math.min(s.sourceOutSec, maxOut) }))
+      .filter((s) => s.sourceOutSec - s.sourceInSec >= 0.2)
+      .map((s) => ({
+        segment: s.segment,
+        sourceInSec: s.sourceInSec,
+        sourceOutSec: s.sourceOutSec,
+        broll: s.broll,
+        visualConcept: s.broll ? s.visualConcept || s.visibleNow : `A-roll: ${s.visibleNow || "speaker on camera"}`,
+        primarySubject: s.primarySubject,
+        shotType: s.shotType,
+        cameraMovement: s.cameraMovement,
+        transition: s.transition,
+        onScreenText: s.onScreenText,
+        stockQuery: s.stockQuery,
+        memeReference: s.memeReference,
+        generationPrompt: s.generationPrompt,
+        audioVibe: s.audioVibe,
+        sfx: s.sfx,
+      }));
+    if (segments.length === 0) throw new ServiceError("Gemini returned no usable segments for this footage.", 502, "AI_FAILED");
+
+    const src = describeSource(input.video);
+    const bp = buildBlueprint(
+      { title: input.title || plan.title, overallTone: plan.overallTone, segments },
+      settings,
+      {
+        source: "gemini_video",
+        script: segments.map((s) => s.segment).join(" "),
+        sourceMedia: { ...src, durationSec: plan.sourceDurationSec },
+      },
+    );
+    bp.qa.push(
+      ...plan.removed.slice(0, 25).map((r) => ({
+        level: "info" as const,
+        code: "CUT_FROM_SOURCE",
+        message: `Removed ${r.sourceInSec}s-${r.sourceOutSec}s of source: ${r.reason}`,
+      })),
+    );
+    return { task: "plan_edit", blueprint: this.store.save(bp), footageSummary: plan.footageSummary, removed: plan.removed };
   }
 
   /** Script → timed blueprint, via Gemini or the offline heuristic planner. */
@@ -110,7 +215,7 @@ export class ArchitectService {
       const bp = buildBlueprint(
         { title: v2.data.title, overallTone: v2.data.overallTone, segments: v2.data.segments.map(segmentToDraft) },
         this.settings({ ...v2.data.settings, ...settings }),
-        { source: "import", script: v2.data.script },
+        { source: "import", script: v2.data.script, sourceMedia: v2.data.sourceMedia },
       );
       return this.store.save(bp);
     }

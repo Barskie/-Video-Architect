@@ -9,10 +9,12 @@ import {
   ScriptSchema,
   SegmentDraftSchema,
   SegmentOperationSchema,
+  VideoTaskSchema,
   type VideoBlueprint,
 } from "../src/core";
 import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
 import { ArchitectService, ServiceError } from "./service";
+import { VideoInputError, parseVideoInput } from "./video";
 
 const SettingsInput = ProductionSettingsSchema.partial().optional().describe(
   "Production settings (all optional): fps, aspectRatio, platform, wordsPerMinute, segmentMinSec, segmentMaxSec, hookMaxSec, targetDurationSec, generativeModel.",
@@ -34,6 +36,7 @@ export function summarize(bp: VideoBlueprint) {
     overallTone: bp.overallTone,
     source: bp.source,
     settings: bp.settings,
+    sourceMedia: bp.sourceMedia,
     totalDurationSec: bp.totalDurationSec,
     segmentCount: bp.segments.length,
     qa: bp.qa,
@@ -43,6 +46,7 @@ export function summarize(bp: VideoBlueprint) {
       durationSec: s.durationSec,
       durationLocked: s.durationLocked,
       isHook: s.isHook,
+      ...(s.sourceInSec !== null ? { sourceInSec: s.sourceInSec, sourceOutSec: s.sourceOutSec, broll: s.broll } : {}),
       segment: s.segment,
       visualConcept: s.visualConcept,
       shotType: s.shotType,
@@ -63,6 +67,8 @@ function fail(err: unknown): CallToolResult {
   const message =
     err instanceof ServiceError
       ? `${err.code}: ${err.message}`
+      : err instanceof VideoInputError
+        ? `INVALID_VIDEO: ${err.message}`
       : err instanceof z.ZodError
         ? `INVALID_INPUT: ${err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`
         : err instanceof Error
@@ -79,13 +85,19 @@ async function run(fn: () => unknown | Promise<unknown>): Promise<CallToolResult
   }
 }
 
-export function createMcpServer(service: ArchitectService, baseUrl: string): McpServer {
+export interface McpOptions {
+  /** Allow `filePath` video inputs (local stdio/CLI only — never on a public HTTP server). */
+  allowLocalFiles?: boolean;
+}
+
+export function createMcpServer(service: ArchitectService, baseUrl: string, options: McpOptions = {}): McpServer {
   const server = new McpServer(
     { name: "video-architect", title: APP_NAME, version: APP_VERSION },
     {
       instructions:
         "Video Architect turns scripts into frame-accurate video production blueprints for AI editing pipelines. " +
-        "Start with analyze_script (or create_blueprint_from_segments if you already split the script), fix qa issues with edit_segments, " +
+        "Start with analyze_script (or create_blueprint_from_segments if you already split the script), or analyze_video when you have footage — Gemini watches the frames and audio. " +
+        "Fix qa issues with edit_segments, " +
         "then export_blueprint: generation_jsonl for text-to-video jobs, otio/fcpxml/fcp7xml/edl for the NLE timeline, srt/vtt for captions. " +
         "Read the video-architect://guide resource for the full workflow.",
     },
@@ -126,6 +138,42 @@ export function createMcpServer(service: ArchitectService, baseUrl: string): Mcp
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     (args) => run(async () => summarize(await service.analyzeScript(args))),
+  );
+
+  server.registerTool(
+    "analyze_video",
+    {
+      title: "Watch a video with Gemini",
+      description:
+        "Gemini watches the video itself (frames + audio, not just a transcript). Tasks: " +
+        "plan_edit — raw footage/A-roll → stored rough-cut blueprint with sourceIn/Out points, dead air and bad takes removed, B-roll cut-aways suggested (exports include an A-roll track referencing the source file); " +
+        "review_cut — score an edited video (hook within the 3-5s window, pacing, retention risks) with timestamped fixes; pass blueprintId to compare against a plan; " +
+        "breakdown — reverse-engineer a reference/viral video's shots, hook and style to emulate. " +
+        "Requires GEMINI_API_KEY on the server. Accepts a YouTube URL, a public https video URL" +
+        (options.allowLocalFiles ? ", a local filePath" : "") +
+        ", or small inline videoBase64 (<18MB).",
+      inputSchema: {
+        task: VideoTaskSchema,
+        videoUrl: z.string().max(2000).optional().describe("YouTube link or public https URL to a video file."),
+        ...(options.allowLocalFiles ? { filePath: z.string().optional().describe("Path to a local video file.") } : {}),
+        videoBase64: z.string().optional().describe("Base64 video bytes for short clips."),
+        mimeType: z.string().optional().describe("MIME type for videoBase64/filePath, e.g. video/mp4."),
+        title: z.string().max(200).optional(),
+        instructions: z.string().max(4000).optional().describe("Editor notes, e.g. 'keep it under 60s, cut the sponsor read'."),
+        blueprintId: z.string().optional().describe("review_cut only: the blueprint this edit was made from."),
+        sampleFps: z.number().min(0.1).max(10).optional().describe("Frames/sec Gemini samples (default 1). 2-5 gives tighter cut points for fast footage but costs more."),
+        settings: SettingsInput,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    (args) =>
+      run(async () => {
+        const video = parseVideoInput(args as { videoUrl?: string; filePath?: string; videoBase64?: string; mimeType?: string }, {
+          allowLocalFiles: Boolean(options.allowLocalFiles),
+        });
+        const result = await service.analyzeVideo({ ...args, video });
+        return result.task === "plan_edit" ? { ...result, blueprint: summarize(result.blueprint) } : result;
+      }),
   );
 
   server.registerTool(

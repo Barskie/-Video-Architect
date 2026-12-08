@@ -1,7 +1,7 @@
 /** Text-based exports: captions, shot lists, and generation manifests. */
 import type { VideoBlueprint } from "../schema";
 import { secondsToClock } from "../timecode";
-import { mediaFileName, frameSize, type NleExportOptions } from "./nle";
+import { brollSegments, mediaFileName, frameSize, type NleExportOptions } from "./nle";
 
 export function toSrt(bp: VideoBlueprint): string {
   return bp.segments
@@ -25,6 +25,9 @@ const CSV_COLUMNS = [
   "startSec",
   "endSec",
   "durationSec",
+  "sourceInSec",
+  "sourceOutSec",
+  "broll",
   "segment",
   "visualConcept",
   "primarySubject",
@@ -59,7 +62,7 @@ export function toMarkdown(bp: VideoBlueprint): string {
     "",
     `**Tone:** ${bp.overallTone || "—"}  `,
     `**Runtime:** ${bp.totalDurationSec}s · ${bp.segments.length} segments · ${s.fps} fps · ${s.aspectRatio} · ${s.platform}  `,
-    `**Blueprint:** \`${bp.id}\` rev ${bp.revision}`,
+    `**Blueprint:** \`${bp.id}\` rev ${bp.revision}${bp.sourceMedia ? `  \n**Source footage:** ${bp.sourceMedia.name}${bp.sourceMedia.url ? ` (${bp.sourceMedia.url})` : ""}` : ""}`,
     "",
   ];
   if (bp.qa.length) {
@@ -72,6 +75,7 @@ export function toMarkdown(bp: VideoBlueprint): string {
       "",
       `> ${seg.segment}`,
       "",
+      ...(seg.sourceInSec !== null ? [`- **A-roll source:** ${seg.sourceInSec}s → ${seg.sourceOutSec}s${seg.broll ? " (B-roll over)" : " (keep on camera)"}`] : []),
       `- **Visual:** ${seg.visualConcept}`,
       `- **Shot:** ${seg.shotType}, ${seg.cameraMovement} · **Transition:** ${seg.transition}`,
       ...(seg.onScreenText ? [`- **On-screen text:** ${seg.onScreenText}`] : []),
@@ -86,14 +90,15 @@ export function toMarkdown(bp: VideoBlueprint): string {
 }
 
 /**
- * One JSON object per line, ready to feed a batch text-to-video job.
+ * One JSON object per line, ready to feed a batch text-to-video job. Only
+ * segments that need a visual are listed (with A-roll, those with broll=true).
  * `outputFile` matches the placeholder media in the EDL/XML/FCPXML/OTIO
  * exports so generated clips relink automatically.
  */
 export function toGenerationJsonl(bp: VideoBlueprint, opts: NleExportOptions = {}): string {
   const { width, height } = frameSize(bp.settings.aspectRatio);
   return (
-    bp.segments
+    brollSegments(bp)
       .map((seg) =>
         JSON.stringify({
           blueprintId: bp.id,

@@ -1,0 +1,6 @@
+{
+  "type": "script",
+  "title": "AI editing in 30 seconds",
+  "script": "Nobody tells you this about AI video. Editors waste hours hunting for B-roll. What if every sentence came with its own shot list, prompt and timeline? That's exactly what this does. Here's how.",
+  "settings": { "platform": "tiktok", "aspectRatio": "9:16", "fps": 30 }
+}

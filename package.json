@@ -1,7 +1,7 @@
 {
   "name": "video-architect",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server/index.ts",
@@ -12,7 +12,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "va": "tsx server/cli.ts",
+    "inbox": "tsx server/cli.ts inbox"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",

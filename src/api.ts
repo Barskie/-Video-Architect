@@ -1,4 +1,4 @@
-import type { ProductionSettingsInput, SegmentOperation, VideoBlueprint } from "./core";
+import type { ProductionSettingsInput, SegmentOperation, VideoBlueprint, VideoBreakdown, VideoReview, VideoTask } from "./core";
 
 const TOKEN_KEY = "video-architect:apiToken";
 
@@ -56,9 +56,25 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export interface Capabilities {
   aiPlanner: { provider: string; model: string } | null;
+  videoUnderstanding: { provider: string; model: string; tasks: VideoTask[] } | null;
+  notes?: string;
   modes: string[];
   mcp: string;
   openapi: string;
+}
+
+export type VideoAnalysis =
+  | { task: "plan_edit"; blueprint: VideoBlueprint; footageSummary: string; removed: { sourceInSec: number; sourceOutSec: number; reason: string }[] }
+  | { task: "review_cut"; review: VideoReview }
+  | { task: "breakdown"; breakdown: VideoBreakdown };
+
+export interface VideoOptions {
+  task: VideoTask;
+  title?: string;
+  instructions?: string;
+  blueprintId?: string;
+  sampleFps?: number;
+  settings: ProductionSettingsInput;
 }
 
 export interface BlueprintSummary {
@@ -74,6 +90,20 @@ export const api = {
   capabilities: () => request<Capabilities>("/"),
   analyze: (body: { script: string; title?: string; mode: string; settings: ProductionSettingsInput }) =>
     request<VideoBlueprint>("/blueprints/analyze", { method: "POST", body: JSON.stringify(body) }),
+  analyzeVideoUrl: (videoUrl: string, opts: VideoOptions) =>
+    request<VideoAnalysis>("/videos/analyze", { method: "POST", body: JSON.stringify({ videoUrl, ...opts }) }),
+  uploadVideo: (file: File, opts: VideoOptions) => {
+    const q = new URLSearchParams({ task: opts.task, name: file.name, settings: JSON.stringify(opts.settings) });
+    if (opts.title) q.set("title", opts.title);
+    if (opts.instructions) q.set("instructions", opts.instructions);
+    if (opts.blueprintId) q.set("blueprintId", opts.blueprintId);
+    if (opts.sampleFps) q.set("sampleFps", String(opts.sampleFps));
+    return request<VideoAnalysis>(`/videos/analyze?${q}`, {
+      method: "POST",
+      body: file,
+      headers: { "content-type": file.type || "video/mp4" },
+    });
+  },
   import: (blueprint: unknown) => request<VideoBlueprint>("/blueprints/import", { method: "POST", body: JSON.stringify({ blueprint }) }),
   list: () => request<{ blueprints: BlueprintSummary[] }>("/blueprints?limit=20"),
   get: (id: string) => request<VideoBlueprint>(`/blueprints/${encodeURIComponent(id)}`),

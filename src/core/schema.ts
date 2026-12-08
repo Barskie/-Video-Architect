@@ -26,7 +26,8 @@ export const ProductionSettingsSchema = z.object({
   wordsPerMinute: z.number().min(80).max(260).default(165).describe("Narration speed used to time segments."),
   segmentMinSec: z.number().min(0.5).max(10).default(2).describe("Shortest allowed visual segment (seconds)."),
   segmentMaxSec: z.number().min(1).max(30).default(4).describe("Longest preferred visual segment (seconds)."),
-  hookMaxSec: z.number().min(1).max(10).default(3).describe("The opening hook must land within this many seconds."),
+  hookMinSec: z.number().min(1).max(10).default(3).describe("Shortest hook: the opening hook section runs at least this long."),
+  hookMaxSec: z.number().min(1).max(15).default(5).describe("Longest hook: the hook must land within this many seconds."),
   targetDurationSec: z.number().min(1).max(3600).optional().describe("Optional target runtime; segments are scaled to fit."),
   generativeModel: z.enum(GENERATIVE_MODELS).default("veo-3.1").describe("Which text-to-video model the prompts are written for."),
 });
@@ -63,6 +64,9 @@ export const SegmentDraftSchema = z.object({
   audioVibe: z.string().optional().describe("Music/sound-bite direction."),
   sfx: z.string().optional().describe("Sound effect cue (whoosh, riser, impact...)."),
   durationSec: z.number().positive().max(60).optional().describe("Explicit duration; overrides narration-based timing."),
+  sourceInSec: z.number().nonnegative().optional().describe("A-roll: start of this segment in the source footage (seconds)."),
+  sourceOutSec: z.number().positive().optional().describe("A-roll: end of this segment in the source footage (seconds)."),
+  broll: z.boolean().optional().describe("Whether this segment needs a B-roll / generated visual (default true)."),
   /** Legacy field from v1 of the app. Mapped to generationPrompt. */
   veoPrompt: z.string().optional(),
 });
@@ -92,6 +96,11 @@ export const AssetSegmentSchema = z.object({
   startSec: z.number().nonnegative(),
   endSec: z.number().nonnegative(),
   durationSec: z.number().positive(),
+  /** A-roll source range in the original footage, when the blueprint came from video. */
+  sourceInSec: z.number().nonnegative().nullable().default(null),
+  sourceOutSec: z.number().positive().nullable().default(null),
+  /** Whether a B-roll / generated visual is placed over this segment. */
+  broll: z.boolean().default(true),
   /** True when the duration was set explicitly and is kept across re-timing. */
   durationLocked: z.boolean(),
   /** HH:MM:SS:FF (non-drop-frame) */
@@ -109,17 +118,25 @@ export const QaIssueSchema = z.object({
 });
 export type QaIssue = z.infer<typeof QaIssueSchema>;
 
+export const SourceMediaSchema = z.object({
+  name: z.string().describe("File name used for the A-roll media in timeline exports, e.g. interview.mp4"),
+  url: z.string().optional().describe("Where the footage came from (YouTube/https URL)."),
+  durationSec: z.number().nonnegative().optional(),
+});
+export type SourceMedia = z.infer<typeof SourceMediaSchema>;
+
 export const VideoBlueprintSchema = z.object({
   schemaVersion: z.literal(2),
   id: z.string(),
   revision: z.number().int().positive(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  source: z.enum(["gemini", "heuristic", "agent", "import"]),
+  source: z.enum(["gemini", "gemini_video", "heuristic", "agent", "import"]),
   title: z.string(),
   overallTone: z.string(),
   script: z.string(),
   settings: ProductionSettingsSchema,
+  sourceMedia: SourceMediaSchema.optional(),
   totalFrames: z.number().int().nonnegative(),
   totalDurationSec: z.number().nonnegative(),
   segments: z.array(AssetSegmentSchema),
@@ -190,3 +207,62 @@ export const ScriptSchema = z
   .string()
   .min(1, "Script is empty")
   .max(MAX_SCRIPT_CHARS, `Script exceeds ${MAX_SCRIPT_CHARS} characters`);
+
+// ------------------------------------------------------------ video analysis
+
+export const VIDEO_TASKS = ["plan_edit", "review_cut", "breakdown"] as const;
+export const VideoTaskSchema = z
+  .enum(VIDEO_TASKS)
+  .describe(
+    "plan_edit: watch raw footage/A-roll and produce a rough-cut blueprint with source in/out points; " +
+      "review_cut: critique an edited video (hook, pacing, retention risks) with timestamped fixes; " +
+      "breakdown: reverse-engineer a reference video's structure (shots, hook technique, text, audio) to emulate it.",
+  );
+export type VideoTask = z.infer<typeof VideoTaskSchema>;
+
+export const VideoReviewSchema = z.object({
+  summary: z.string(),
+  overallScore: z.number().min(0).max(10),
+  hook: z.object({
+    score: z.number().min(0).max(10),
+    endsAtSec: z.number().nonnegative(),
+    technique: z.string(),
+    notes: z.string(),
+  }),
+  pacing: z.object({
+    averageShotSec: z.number().nonnegative(),
+    notes: z.string(),
+  }),
+  issues: z.array(
+    z.object({
+      atSec: z.number().nonnegative(),
+      endSec: z.number().nonnegative().optional(),
+      severity: z.enum(["low", "medium", "high"]),
+      category: z.string(),
+      note: z.string(),
+      fix: z.string(),
+    }),
+  ),
+  strengths: z.array(z.string()),
+});
+export type VideoReview = z.infer<typeof VideoReviewSchema>;
+
+export const VideoBreakdownSchema = z.object({
+  summary: z.string(),
+  durationSec: z.number().nonnegative(),
+  hook: z.object({ endsAtSec: z.number().nonnegative(), technique: z.string(), whyItWorks: z.string() }),
+  averageShotSec: z.number().nonnegative(),
+  shots: z.array(
+    z.object({
+      startSec: z.number().nonnegative(),
+      endSec: z.number().nonnegative(),
+      description: z.string(),
+      shotType: z.string(),
+      onScreenText: z.string(),
+      audio: z.string(),
+    }),
+  ),
+  styleNotes: z.array(z.string()),
+  replicationTips: z.array(z.string()),
+});
+export type VideoBreakdown = z.infer<typeof VideoBreakdownSchema>;

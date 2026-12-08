@@ -12,6 +12,7 @@ import {
   SegmentDraftSchema,
   SegmentOperationSchema,
   VideoBlueprintSchema,
+  VideoTaskSchema,
   buildBlueprint,
   exportBlueprint,
   segmentToDraft,
@@ -20,6 +21,7 @@ import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
 import { createMcpServer, summarize } from "./mcp";
 import { buildOpenApi } from "./openapi";
 import { ArchitectService, ServiceError } from "./service";
+import { VideoInputError, guessMime, parseVideoInput } from "./video";
 
 export interface AppConfig {
   apiTokens: string[];
@@ -28,6 +30,7 @@ export interface AppConfig {
   rateLimitPerMinute: number;
   aiRateLimitPerMinute: number;
   trustProxy: boolean;
+  maxUploadMb: number;
 }
 
 export function appConfigFromEnv(): AppConfig {
@@ -43,6 +46,7 @@ export function appConfigFromEnv(): AppConfig {
     rateLimitPerMinute: Number(process.env.RATE_LIMIT_PER_MINUTE) || 300,
     aiRateLimitPerMinute: Number(process.env.AI_RATE_LIMIT_PER_MINUTE) || 20,
     trustProxy: process.env.TRUST_PROXY === "true",
+    maxUploadMb: Number(process.env.MAX_UPLOAD_MB) || 200,
   };
 }
 
@@ -122,14 +126,19 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     next();
   });
 
-  app.use(["/api", "/mcp"], express.json({ limit: "2mb" }));
+  app.use(["/api", "/mcp"], express.json({ limit: "30mb" })); // room for small inline videoBase64 clips
+  app.use(
+    "/api/v1/videos",
+    express.raw({ type: ["video/*", "application/octet-stream"], limit: `${config.maxUploadMb}mb` }),
+  );
 
   // Auth + rate limiting for API and MCP (discovery docs stay public).
   const guard = (req: Request, res: Response, next: NextFunction) => {
     if (req.path === "/v1/openapi.json") return next();
     if (config.apiTokens.length) {
       const header = req.get("authorization") ?? "";
-      const token = header.startsWith("Bearer ") ? header.slice(7).trim() : (req.get("x-api-key") ?? "");
+      // Accept "Bearer <t>", a bare token in Authorization (some MCP hosts send it raw), or X-API-Key.
+      const token = /^bearer\s+/i.test(header) ? header.replace(/^bearer\s+/i, "").trim() : header.trim() || (req.get("x-api-key") ?? "");
       if (!token || !config.apiTokens.some((t) => safeEqual(t, token))) {
         res.setHeader("WWW-Authenticate", 'Bearer realm="video-architect"');
         return sendError(res, 401, "UNAUTHORIZED", "Missing or invalid API token.");
@@ -241,6 +250,55 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     }),
   );
 
+  // Gemini video understanding. JSON body {videoUrl|videoBase64, task, ...}
+  // or a raw video upload (Content-Type: video/*) with options in the query string.
+  const VideoBody = z.object({
+    task: VideoTaskSchema,
+    videoUrl: z.string().max(2000).optional(),
+    videoBase64: z.string().optional(),
+    mimeType: z.string().optional(),
+    name: z.string().max(200).optional(),
+    title: z.string().max(200).optional(),
+    instructions: z.string().max(4000).optional(),
+    blueprintId: z.string().optional(),
+    sampleFps: z.coerce.number().min(0.1).max(10).optional(),
+    settings: ProductionSettingsSchema.partial().optional(),
+  });
+  api.post(
+    "/videos/analyze",
+    route(async (req, res) => {
+      const rl = aiLimiter.check(req.ip ?? "unknown");
+      if (!rl.ok) {
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        return sendError(res, 429, "RATE_LIMITED", "Too many analyze requests.");
+      }
+      const isUpload = Buffer.isBuffer(req.body);
+      const q = req.query as Record<string, string | undefined>;
+      const body = VideoBody.parse(
+        isUpload
+          ? { ...q, settings: q.settings ? JSON.parse(q.settings) : undefined }
+          : req.body,
+      );
+      let video;
+      try {
+        video = isUpload
+          ? {
+              kind: "bytes" as const,
+              data: req.body as Buffer,
+              mimeType: req.is("video/*") ? (req.get("content-type") ?? "video/mp4").split(";")[0] : guessMime(body.name ?? ""),
+              name: body.name,
+            }
+          : parseVideoInput(body, { allowLocalFiles: false });
+      } catch (err) {
+        if (err instanceof VideoInputError) throw new ServiceError(err.message, 400, "INVALID_VIDEO");
+        throw err;
+      }
+      if (video.kind === "bytes" && video.data.length === 0) throw new ServiceError("Uploaded video is empty.", 400, "INVALID_VIDEO");
+      const result = await service.analyzeVideo({ ...body, video });
+      res.status(result.task === "plan_edit" ? 201 : 200).json(result);
+    }),
+  );
+
   const DraftBody = z.object({
     title: z.string().min(1).max(200),
     overallTone: z.string().max(500).optional(),
@@ -346,7 +404,14 @@ export function createApp(service: ArchitectService, config: AppConfig) {
         ? buildBlueprint(
             { title: v2.data.title, overallTone: v2.data.overallTone, segments: v2.data.segments.map(segmentToDraft) },
             { ...v2.data.settings, ...body.settings },
-            { source: v2.data.source, script: v2.data.script, id: v2.data.id, revision: v2.data.revision, createdAt: v2.data.createdAt },
+            {
+              source: v2.data.source,
+              script: v2.data.script,
+              id: v2.data.id,
+              revision: v2.data.revision,
+              createdAt: v2.data.createdAt,
+              sourceMedia: v2.data.sourceMedia,
+            },
           )
         : buildBlueprint(BlueprintDraftSchema.parse(body.blueprint), body.settings, { source: "import" });
       sendExport(res, exportBlueprint(bp, format, body), false);
@@ -381,8 +446,9 @@ function isAnalyzeCall(body: unknown): boolean {
       m &&
       typeof m === "object" &&
       (m as { method?: string }).method === "tools/call" &&
-      (m as { params?: { name?: string; arguments?: { mode?: string } } }).params?.name === "analyze_script" &&
-      (m as { params?: { arguments?: { mode?: string } } }).params?.arguments?.mode !== "heuristic",
+      ((m as { params?: { name?: string } }).params?.name === "analyze_video" ||
+        ((m as { params?: { name?: string } }).params?.name === "analyze_script" &&
+          (m as { params?: { arguments?: { mode?: string } } }).params?.arguments?.mode !== "heuristic")),
   );
 }
 
