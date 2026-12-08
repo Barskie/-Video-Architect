@@ -3,11 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>My Google AI Studio App</title>
+    <title>Video Architect — script to frame-accurate edit blueprint</title>
+    <meta name="description" content="Turn a video script into a timed production blueprint: 2-4s visual swaps, hook, stock search links, text-to-video prompts, and EDL / FCP XML / FCPXML / OTIO timelines. Usable by AI agents via MCP and REST." />
+    <!-- Machine-readable entry points for AI agents and crawlers -->
+    <link rel="alternate" type="text/markdown" title="Agent guide (llms.txt)" href="/llms.txt" />
+    <link rel="service-desc" type="application/openapi+json" href="/api/v1/openapi.json" />
+    <link rel="mcp" href="/.well-known/mcp.json" />
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <h1>Video Architect</h1>
+      <p>Script → frame-accurate video production blueprint for AI editing pipelines.</p>
+      <ul>
+        <li>MCP server (Streamable HTTP): <code>/mcp</code></li>
+        <li>REST API: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a></li>
+        <li>Agent guide: <a href="/llms.txt">/llms.txt</a></li>
+      </ul>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-
