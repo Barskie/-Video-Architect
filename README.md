@@ -9,7 +9,7 @@
 Veo), burns in captions and renders the video with ffmpeg. It also exports timelines for Premiere, Resolve,
 Final Cut and OpenTimelineIO if you want to finish the edit by hand.
 
-People use the web UI. **AI agents** (Claude Code, Claude Desktop, Grok, OpenClaw, Codex, Cursor…) use the same
+People use the web UI. **AI agents** (Grok Bot, Claude Code, Claude Desktop, OpenClaw, Codex, Cursor…) use the same
 features over **MCP**, a **CLI**, **REST**, or just **git**.
 
 ```
@@ -30,7 +30,7 @@ Once an agent can reach this repo (setup below), plain requests work:
 >
 > *"Make a video from this script, generate the B-roll with Veo, and send me the download link."*
 >
-> *(in Grok or Claude chat)* *"Make a 30s reel from this script. Generate the B-roll with Higgsfield, then give me the link."*
+> *(to your Grok Bot)* *"Make a 30s reel from this script. Generate the B-roll with Higgsfield, then give me the link."*
 
 Behind the scenes that is one command:
 
@@ -69,7 +69,21 @@ renderer needs the actual file, so upload your own copy to render a rough cut.
 
 ## Connect your agent
 
-### Grok chat, Claude chat and Claude Code (remote connector)
+### Grok Bot
+Grok Bot's Bots have their own cloud computer, so Video Architect runs **inside the Bot**: no server, your chat
+attachments are local files, and the finished MP4 comes back in the conversation. Send your Bot:
+
+> Set up Video Architect: run `npx -y github:Barskie/-Video-Architect doctor` in your terminal, add an MCP server by
+> command named `video-architect` (command `npx`, arguments `-y github:Barskie/-Video-Architect mcp`), ask me for
+> `GEMINI_API_KEY` with the secure secret card, and save
+> https://github.com/Barskie/-Video-Architect/blob/main/plugins/video-architect/skills/video-architect/SKILL.md
+> as a skill called "Video Architect".
+
+Then *"turn this script into a TikTok"* or *(attach footage)* *"cut this to a 40 s reel"*. The Bot can make B-roll
+with its own image/video creation, Higgsfield or OpenArt and attach it. Details and the plugin package:
+[`plugins/video-architect/`](plugins/video-architect/README.md).
+
+### Claude chat and Claude Code (remote connector)
 Chat apps reach tools through a **remote MCP connector**, which is a public URL. Run the server somewhere public
 ([Deploy](#deploy)), or tunnel your own computer, and always set `API_TOKEN`:
 ```bash
@@ -83,7 +97,7 @@ always send headers; keep that URL private. The web UI's **Agent access** panel 
   Connectors you add on claude.ai also show up in **Claude Code** when you're signed in with the same account. Or add
   it to Claude Code directly:
   `claude mcp add --transport http video-architect https://<host>/mcp --header "Authorization: Bearer <API_TOKEN>"`
-- **Grok (grok.com and the apps):** add a custom MCP connector under Grok's connector settings with the same URL.
+- **Grok Bot**, if you'd rather run one shared server than run it on the Bot's computer: *Connect apps → Add a custom connector*, Type **Remote HTTPS**, the same URL.
 - **Your files:** a remote server can't see your phone or computer, so ask the bot for an upload link
   (*"give me an upload link for my footage"*). It calls `create_upload_link`; you open the page, drop the files in,
   and the bot picks them up with `get_upload`. Finished videos come back as a `downloadUrl`.
@@ -115,22 +129,8 @@ Add the same stdio server under `mcp.servers` in `~/.openclaw/openclaw.json`, or
 `.claude/skills/video-architect/` into your OpenClaw skills folder so it drives the CLI. The
 [OpenClaw docs](https://docs.openclaw.ai) say where your version keeps MCP servers and skills.
 
-### Grok Bot
-Grok Bot's Bots have their own cloud computer, so Video Architect runs **inside the Bot**: no server, your chat
-attachments are local files, and the finished MP4 comes back in the conversation. Send your Bot:
-
-> Set up Video Architect: run `npx -y github:Barskie/-Video-Architect doctor` in your terminal, add an MCP server by
-> command named `video-architect` (command `npx`, arguments `-y github:Barskie/-Video-Architect mcp`), ask me for
-> `GEMINI_API_KEY` with the secure secret card, and save
-> https://github.com/Barskie/-Video-Architect/blob/main/plugins/video-architect/skills/video-architect/SKILL.md
-> as a skill called "Video Architect".
-
-Then *"turn this script into a TikTok"* or *(attach footage)* *"cut this to a 40 s reel"*. The Bot can make B-roll
-with its own image/video creation, Higgsfield or OpenArt and attach it. Details and the plugin package:
-[`plugins/video-architect/`](plugins/video-architect/README.md).
-
-### Grok
-- **Grok in a terminal or coding agent:** point it at `AGENTS.md`. It uses the CLI (`npx -y github:Barskie/-Video-Architect …`), or the stdio MCP config above if the client supports MCP.
+### Grok in a terminal, or through the xAI API
+- **Grok Build or another terminal agent:** point it at `AGENTS.md`. It uses the CLI (`npx -y github:Barskie/-Video-Architect …`), or the stdio MCP config above if the client supports MCP.
 - **Grok via the xAI API:** remote MCP. Deploy the server publicly with `API_TOKEN` set, then:
 ```python
 from openai import OpenAI
@@ -238,7 +238,7 @@ video still needs Gemini.
 3. `attach_media {blueprintId, items: [{segmentId, media: "<result url>"}]}` downloads the results onto the shots.
 4. `render_video` makes the MP4.
 
-In Claude or Grok chat, add the Higgsfield or OpenArt connector next to Video Architect and ask:
+In Grok Bot or Claude chat, add the Higgsfield or OpenArt connector next to Video Architect and ask:
 *"Plan this script with Video Architect, make the B-roll with Higgsfield, attach it and render."*
 
 ### CLI
