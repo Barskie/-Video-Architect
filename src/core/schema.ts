@@ -142,7 +142,7 @@ export const VideoBlueprintSchema = z.object({
   revision: z.number().int().positive(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  source: z.enum(["gemini", "gemini_video", "heuristic", "agent", "import"]),
+  source: z.enum(["gemini", "openrouter", "gemini_video", "heuristic", "agent", "import"]),
   title: z.string(),
   overallTone: z.string(),
   script: z.string(),

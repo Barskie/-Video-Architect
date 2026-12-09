@@ -2,9 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
-import { createGeminiPlanner, geminiConfigFromEnv } from "./gemini";
 import { JobQueue } from "./jobs";
 import { MediaStore } from "./media";
+import { createPlanner } from "./openrouter";
 import { ArchitectService } from "./service";
 import { BlueprintStore } from "./store";
 
@@ -35,7 +35,7 @@ export function createService(root = process.cwd()): ArchitectService {
   const mediaDir = path.resolve(root, process.env.MEDIA_DIR || (tmp ? path.join(tmp, "media") : path.join(home, "media")));
   const rendersDir = path.resolve(root, process.env.RENDERS_DIR || (tmp ? path.join(tmp, "renders") : path.join(home, "renders")));
   const store = new BlueprintStore(blueprintsDir, Number(process.env.MAX_BLUEPRINTS) || 500);
-  return new ArchitectService(store, createGeminiPlanner(geminiConfigFromEnv()), {
+  return new ArchitectService(store, createPlanner(), {
     media: new MediaStore(mediaDir),
     jobs: new JobQueue(rendersDir),
   });

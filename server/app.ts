@@ -23,6 +23,7 @@ import { createMcpServer, renderView, summarize } from "./mcp";
 import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
 import { buildOpenApi } from "./openapi";
 import { ArchitectService, ServiceError } from "./service";
+import { uploadPage } from "./uploads";
 import { VideoInputError, guessMime, parseVideoInput } from "./video";
 
 export interface AppConfig {
@@ -146,7 +147,11 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     if (config.apiTokens.length) {
       const header = req.get("authorization") ?? "";
       // Accept "Bearer <t>", a bare token in Authorization (some MCP hosts send it raw), or X-API-Key.
-      const token = /^bearer\s+/i.test(header) ? header.replace(/^bearer\s+/i, "").trim() : header.trim() || (req.get("x-api-key") ?? "");
+      // Chat apps that only take a URL can put the token in it: /mcp/k/<token> or ?key=<token>.
+      const inPath = req.baseUrl === "/mcp" ? /^\/k\/([^/]+)/.exec(req.path)?.[1] : undefined;
+      const token = /^bearer\s+/i.test(header)
+        ? header.replace(/^bearer\s+/i, "").trim()
+        : header.trim() || (req.get("x-api-key") ?? "") || (inPath ? decodeURIComponent(inPath) : "") || String(req.query.key ?? "");
       if (!token || !config.apiTokens.some((t) => safeEqual(t, token))) {
         res.setHeader("WWW-Authenticate", 'Bearer realm="video-architect"');
         return sendError(res, 401, "UNAUTHORIZED", "Missing or invalid API token.");
@@ -211,10 +216,40 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     }),
   );
 
+  // Upload links: the page a chat assistant sends the user to. The unguessable
+  // link is the credential (no API token), and it expires.
+  app.get(
+    "/upload/:id",
+    route((req, res) => {
+      const link = service.uploads.get(req.params.id);
+      res.setHeader("Cache-Control", "no-store");
+      if (!link) return res.status(404).type("text/plain").send("This upload link has expired or doesn't exist. Ask your assistant for a new one.");
+      res.type("html").send(uploadPage(link, config.maxUploadMb));
+    }),
+  );
+  app.post(
+    "/upload/:id",
+    route(async (req, res) => {
+      const rl = generalLimiter.check(req.ip ?? "unknown");
+      if (!rl.ok) return sendError(res, 429, "RATE_LIMITED", "Too many requests.");
+      const link = service.uploads.get(req.params.id);
+      if (!link) return sendError(res, 404, "NOT_FOUND", "Upload link expired or not found.");
+      if (link.mediaIds.length >= 50) return sendError(res, 400, "INVALID_INPUT", "This link already has 50 files.");
+      const maxBytes = config.maxUploadMb * 1024 * 1024;
+      if (Number(req.get("content-length") || 0) > maxBytes) {
+        return sendError(res, 413, "PAYLOAD_TOO_LARGE", `Files are limited to ${config.maxUploadMb}MB.`);
+      }
+      const name = String(req.query.name ?? "upload").slice(0, 200);
+      const rec = await service.withMedia(() => service.media.addStream(name, req, maxBytes, req.get("content-type")));
+      service.uploads.addMedia(link.id, rec.id);
+      res.status(201).json(rec);
+    }),
+  );
+
   // ------------------------------------------------------------- MCP
 
   app.post(
-    "/mcp",
+    ["/mcp", "/mcp/k/:key"],
     route(async (req, res) => {
       if (isAnalyzeCall(req.body)) {
         const rl = aiLimiter.check(req.ip ?? "unknown");
@@ -234,7 +269,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
       await transport.handleRequest(req, res, req.body);
     }),
   );
-  app.all("/mcp", (_req, res) => {
+  app.all(["/mcp", "/mcp/k/:key"], (_req, res) => {
     res.setHeader("Allow", "POST, OPTIONS");
     res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed. This server is stateless: use POST." }, id: null });
   });
@@ -351,6 +386,19 @@ export function createApp(service: ArchitectService, config: AppConfig) {
       if (declared > maxBytes) return sendError(res, 413, "PAYLOAD_TOO_LARGE", `Uploads are limited to ${config.maxUploadMb}MB (MAX_UPLOAD_MB).`);
       const rec = await service.withMedia(() => service.media.addStream(name, req, maxBytes, req.get("content-type")));
       res.status(201).json(rec);
+    }),
+  );
+  api.post("/uploads", (req, res) => {
+    const body = z.object({ label: z.string().max(200).optional(), expiresInHours: z.number().min(1).max(168).optional() }).parse(req.body ?? {});
+    const link = service.uploads.create(body.label, body.expiresInHours);
+    res.status(201).json({ uploadId: link.id, url: `${baseUrl(req)}/upload/${link.id}`, expiresAt: link.expiresAt });
+  });
+  api.get(
+    "/uploads/:id",
+    route((req, res) => {
+      const link = service.uploads.peek(req.params.id);
+      if (!link) return sendError(res, 404, "NOT_FOUND", "Upload link not found.");
+      res.json({ ...link, media: link.mediaIds.map((id) => service.media.get(id)).filter(Boolean) });
     }),
   );
   api.get("/media", (req, res) => {
@@ -599,5 +647,5 @@ export async function attachFrontend(app: express.Express, root: string, dev: bo
     return;
   }
   app.use(express.static(dist, { index: false, maxAge: "1h" }));
-  app.get(/^(?!\/(api|mcp|renders)\b).*/, (_req, res) => res.sendFile(path.join(dist, "index.html")));
+  app.get(/^(?!\/(api|mcp|renders|upload)\b).*/, (_req, res) => res.sendFile(path.join(dist, "index.html")));
 }

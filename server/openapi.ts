@@ -270,6 +270,24 @@ export function buildOpenApi(baseUrl: string) {
         get: { operationId: "getMedia", summary: "Media record", parameters: [idParam], responses: { "200": { description: "OK" }, ...errorResponses } },
         delete: { operationId: "deleteMedia", summary: "Remove from the library", parameters: [idParam], responses: { "204": { description: "Deleted" }, ...errorResponses } },
       },
+      "/uploads": {
+        post: {
+          operationId: "createUploadLink",
+          summary: "Create an expiring upload page the user can open on their phone/computer to send files (for chat apps that can't pass files)",
+          requestBody: {
+            content: json({ type: "object", properties: { label: { type: "string" }, expiresInHours: { type: "number", minimum: 1, maximum: 168 } } }),
+          },
+          responses: { "201": { description: "{uploadId, url, expiresAt} — give the url to the user" }, ...errorResponses },
+        },
+      },
+      "/uploads/{id}": {
+        get: {
+          operationId: "getUpload",
+          summary: "Files uploaded through a link so far (media records with med_ ids)",
+          parameters: [idParam],
+          responses: { "200": { description: "OK" }, ...errorResponses },
+        },
+      },
       "/media/{id}/file": {
         get: { operationId: "getMediaFile", summary: "Download the media file", parameters: [idParam], responses: { "200": { description: "File" }, ...errorResponses } },
       },

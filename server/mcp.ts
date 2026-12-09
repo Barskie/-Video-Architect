@@ -14,7 +14,9 @@ import {
 } from "../src/core";
 import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
 import type { RenderJob } from "./jobs";
+import { isMediaId } from "./media";
 import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
+import { segmentsMissingVisuals } from "./render";
 import { ArchitectService, ServiceError } from "./service";
 import { VideoInputError, parseVideoInput } from "./video";
 
@@ -79,6 +81,7 @@ export function renderView(job: RenderJob, baseUrl: string, local: boolean) {
           blueprintRevision: result.blueprintRevision,
           voiceover: result.voiceover,
           generatedClips: result.generatedClips,
+          ...(result.generator ? { generator: result.generator } : {}),
           shots: result.segments,
           warnings: result.warnings,
         }
@@ -130,7 +133,9 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
         "Start with analyze_script (or create_blueprint_from_segments if you already split the script), or analyze_video when you have footage — Gemini watches the frames and audio. " +
         "Fix qa issues with edit_segments, " +
         "then export_blueprint: generation_jsonl for text-to-video jobs, otio/fcpxml/fcp7xml/edl for the NLE timeline, srt/vtt for captions. " +
-        "To get an actual MP4 back: make_video (script or footage in, video out) or render_video for an existing blueprint; add your own footage/B-roll with add_media. " +
+        "To get an actual MP4 back: make_video (script or footage in, video out) or render_video for an existing blueprint. " +
+        "User's own files: add_media (url/path), or create_upload_link when you're in a chat app and the files are on the user's device. " +
+        "B-roll: broll_jobs lists shots that need visuals with prompts; generate them with any image/video tools you have (e.g. Higgsfield, OpenArt, fal MCPs) and attach_media the result URLs, or render_video generateBroll=true to let the server generate them (veo/fal/higgsfield/openrouter). " +
         "Read the video-architect://guide resource for the full workflow.",
     },
   );
@@ -383,6 +388,10 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
     titles: renderShape.titles.optional(),
     quality: renderShape.quality.optional(),
     generateBroll: renderShape.generateBroll.optional(),
+    brollProvider: renderShape.brollProvider.optional(),
+    brollModel: renderShape.brollModel,
+    brollKind: renderShape.brollKind.optional(),
+    brollParams: renderShape.brollParams,
     maxGeneratedClips: renderShape.maxGeneratedClips.optional(),
     sourceMedia: renderShape.sourceMedia,
     music: renderShape.music,
@@ -439,7 +448,7 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
       description:
         "Renders a blueprint into a finished MP4 with ffmpeg: each shot uses its attached media, else the A-roll footage, else a captioned card; " +
         "narration is voiced (Gemini TTS, or the computer's voice) and shots are re-timed to the voice; captions and on-screen text are burned in. " +
-        "generateBroll=true fills empty B-roll shots with Veo clips (paid). Returns a render job — " +
+        "generateBroll=true fills empty B-roll shots with generated clips or stills (paid) from brollProvider: veo, fal (fal.ai), higgsfield or openrouter — whichever the server has keys for. Returns a render job — " +
         (local ? "the finished file path and " : "") +
         "a downloadUrl once status is done.",
       inputSchema: { blueprintId: BlueprintId, ...renderInput, waitSec: WaitSec },
@@ -489,6 +498,137 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
       annotations: readOnly,
     },
     ({ renderId, waitSec }) => run(async () => renderView(await service.waitRender(renderId, (waitSec ?? defaultWait) * 1000), baseUrl, local)),
+  );
+
+  server.registerTool(
+    "broll_jobs",
+    {
+      title: "List shots that need B-roll",
+      description:
+        "Shots with no picture yet, with a ready-to-use text-to-image/video prompt, duration and aspect ratio for each. " +
+        "Generate them with any image/video tool you have (Higgsfield, OpenArt, fal, Runway MCPs…), then attach the results with attach_media. " +
+        "Or let the server do it: render_video generateBroll=true (configuredGenerators lists the providers it has keys for).",
+      inputSchema: { blueprintId: BlueprintId },
+      annotations: readOnly,
+    },
+    ({ blueprintId }) =>
+      run(() => {
+        const bp = service.get(blueprintId);
+        const hasSource = Boolean(bp.sourceMedia?.ref);
+        const shots = segmentsMissingVisuals(bp, undefined, hasSource).filter((s) => s.broll || s.sourceInSec === null);
+        return {
+          blueprintId: bp.id,
+          revision: bp.revision,
+          aspectRatio: bp.settings.aspectRatio,
+          shots: shots.map((s) => ({
+            segmentId: s.id,
+            durationSec: s.durationSec,
+            prompt: s.generationPrompt,
+            ...(s.negativePrompt ? { negativePrompt: s.negativePrompt } : {}),
+            visualConcept: s.visualConcept,
+            narration: s.segment,
+          })),
+          configuredGenerators: service.generators().map((g) => ({ provider: g.id, kinds: g.kinds, models: g.models })),
+          next: shots.length
+            ? "Generate each shot (video or image) with your own tools, then call attach_media {blueprintId, items:[{segmentId, media:<https URL>}]}. Or render_video with generateBroll=true."
+            : "Every shot has a picture. Call render_video.",
+        };
+      }),
+  );
+
+  server.registerTool(
+    "attach_media",
+    {
+      title: "Attach B-roll to shots",
+      description:
+        "Puts media on shots in one call. media is a med_ id, a public https URL (downloaded and kept, so expiring links from generators are safe)" +
+        (local ? ", or a local file path" : "") +
+        ". Use it after generating B-roll with another tool (Higgsfield, OpenArt, fal…) or after the user uploads files (create_upload_link).",
+      inputSchema: {
+        blueprintId: BlueprintId,
+        items: z
+          .array(z.object({ segmentId: z.string(), media: z.string().max(2000).describe("med_ id, https URL" + (local ? " or local path" : "")) }))
+          .min(1)
+          .max(100),
+        expectedRevision: ExpectedRevision,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    ({ blueprintId, items, expectedRevision }) =>
+      run(async () => {
+        service.get(blueprintId);
+        const attached: { segmentId: string; mediaId: string; kind: string }[] = [];
+        for (const item of items) {
+          const ref = item.media.trim();
+          const rec = await service.withMedia(async () => {
+            if (isMediaId(ref)) {
+              const r = service.media.get(ref);
+              if (!r) throw new ServiceError(`Media ${ref} not found.`, 404, "NOT_FOUND");
+              return r;
+            }
+            if (/^https:\/\//i.test(ref)) return service.media.addUrl(ref);
+            if (!local) throw new ServiceError("media must be a med_ id or a public https URL on this server.", 400, "LOCAL_FILES_DISABLED");
+            return service.media.addLocalFile(ref);
+          });
+          attached.push({ segmentId: item.segmentId, mediaId: rec.id, kind: rec.kind });
+        }
+        const bp = service.editSegments(
+          blueprintId,
+          attached.map((a) => ({ op: "update", segmentId: a.segmentId, patch: { media: a.mediaId } })),
+          expectedRevision,
+        );
+        const remaining = segmentsMissingVisuals(bp, undefined, Boolean(bp.sourceMedia?.ref)).filter((s) => s.broll || s.sourceInSec === null);
+        return {
+          blueprintId: bp.id,
+          revision: bp.revision,
+          attached,
+          shotsStillWithoutMedia: remaining.map((s) => s.id),
+          next: remaining.length ? "Attach the rest, or render now (empty shots become captioned cards)." : "All shots have media. Call render_video.",
+        };
+      }),
+  );
+
+  server.registerTool(
+    "create_upload_link",
+    {
+      title: "Create an upload link for the user",
+      description:
+        "Returns a web page link where the user uploads files from their phone or computer (footage, B-roll, images, music). " +
+        "Use it when the user wants to use their own files but you can't send them yourself (chat apps). " +
+        "Give them the url, wait until they say they're done, then call get_upload for the media ids.",
+      inputSchema: {
+        label: z.string().max(200).optional().describe("What to upload, shown on the page, e.g. 'Raw interview footage'."),
+        expiresInHours: z.number().min(1).max(168).optional().describe("Default 24."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    ({ label, expiresInHours }) =>
+      run(() => {
+        const link = service.uploads.create(label, expiresInHours);
+        return { uploadId: link.id, url: `${baseUrl}/upload/${link.id}`, expiresAt: link.expiresAt, next: "Send the url to the user. When they're done, call get_upload with uploadId." };
+      }),
+  );
+
+  server.registerTool(
+    "get_upload",
+    {
+      title: "Get files from an upload link",
+      description: "Lists the files the user uploaded through create_upload_link, with med_ ids to use as footage (make_video video, render_video sourceMedia), B-roll (attach_media) or music.",
+      inputSchema: { uploadId: z.string().describe("upl_... id from create_upload_link") },
+      annotations: readOnly,
+    },
+    ({ uploadId }) =>
+      run(() => {
+        const link = service.uploads.peek(uploadId);
+        if (!link) throw new ServiceError(`Upload link ${uploadId} not found.`, 404, "NOT_FOUND");
+        const media = link.mediaIds.map((id) => service.media.get(id)).filter(Boolean);
+        return {
+          uploadId: link.id,
+          expiresAt: link.expiresAt,
+          media,
+          next: media.length ? "Use these med_ ids." : "Nothing uploaded yet. Ask the user to open the link and upload, then call again.",
+        };
+      }),
   );
 
   // ------------------------------------------------------------ resources

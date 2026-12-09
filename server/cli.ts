@@ -67,14 +67,15 @@ Output
       --broll-dir dir        Folder of <segmentId>.mp4/.png clips (e.g. generated B-roll)
       --voiceover auto|gemini|system|none  --voice Kore  --voice-style "energetic"
       --no-fit (keep timing instead of fitting shots to the voice)
-      --generate-broll [--max-clips 8]  Veo B-roll for empty shots (paid, needs key)
+      --generate-broll [--max-clips 8]  Generate B-roll for empty shots (paid; needs a provider key)
+          --broll-provider auto|veo|fal|higgsfield|openrouter  --broll-model <id>  --broll-kind video|image
       --music track.mp3 [--music-volume 0.12]  --no-captions  --no-titles
       --quality draft|standard|high
   export <id> <format|all> [-o path]  Formats: ${EXPORT_FORMATS.join(", ")}
       --media-prefix /path/to/media/  --ext mov  --source-media interview.mp4
   inbox [--dir inbox] [--out outbox] [--force]  Process git inbox jobs (see AGENTS.md)
   capabilities                    What this install can do (AI on/off, formats, defaults)
-  doctor                          Check ffmpeg, Gemini key, voice and where data is stored
+  doctor                          Check ffmpeg, AI keys, voice, B-roll providers and where data is stored
 
 Servers
   mcp                             MCP over stdio (for Claude Desktop, OpenClaw, Cursor, Grok CLI...)
@@ -140,6 +141,9 @@ async function main() {
       quality: { type: "string" },
       "generate-broll": { type: "boolean" },
       "max-clips": { type: "string" },
+      "broll-provider": { type: "string" },
+      "broll-model": { type: "string" },
+      "broll-kind": { type: "string" },
       music: { type: "string" },
       "music-volume": { type: "string" },
       copy: { type: "boolean" },
@@ -195,6 +199,9 @@ async function main() {
     quality: (f.quality as RenderRequest["quality"]) ?? "standard",
     generateBroll: Boolean(f["generate-broll"]),
     maxGeneratedClips: num(f["max-clips"]),
+    brollProvider: f["broll-provider"] as RenderRequest["brollProvider"],
+    brollModel: f["broll-model"],
+    brollKind: f["broll-kind"] as RenderRequest["brollKind"],
     sourceMedia: f.source,
     music: f.music,
     musicVolume: num(f["music-volume"]),
@@ -265,11 +272,14 @@ async function main() {
         dataDir: dataHome(root),
         ffmpeg: ff ? { path: ff.path, version: ff.version, h264: ff.h264, captions: ff.drawtext ? "drawtext" : ff.ass ? "libass" : null } : null,
         font: findFont(),
-        gemini: caps.aiPlanner ? { model: caps.aiPlanner.model, video: caps.videoUnderstanding?.model, tts: service.planner.ttsModel, veo: service.planner.veoModel } : null,
+        planner: caps.aiPlanner,
+        gemini: caps.videoUnderstanding ? { video: caps.videoUnderstanding.model, tts: service.planner.ttsModel, veo: service.planner.veoModel } : null,
         voiceover: caps.rendering?.voiceover ?? null,
+        brollGenerators: caps.generators,
         hints: [
           ff ? null : "Install ffmpeg (macOS: brew install ffmpeg · Ubuntu: sudo apt install ffmpeg · Windows: winget install ffmpeg) or set FFMPEG_PATH.",
-          caps.aiPlanner ? null : `Set GEMINI_API_KEY in .env.local (repo) or ${path.join(dataHome(root), ".env")} to turn on AI planning, video watching, voiceover and Veo B-roll.`,
+          caps.videoUnderstanding ? null : `Set GEMINI_API_KEY in .env.local (repo) or ${path.join(dataHome(root), ".env")} to turn on AI planning, video watching, voiceover and Veo B-roll.`,
+          caps.generators.length ? null : "Optional: FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET or OPENROUTER_API_KEY add more image/video models for generated B-roll.",
           caps.rendering?.voiceover ? null : "No voice available: set GEMINI_API_KEY, or install espeak-ng (Linux) for an offline voice.",
         ].filter(Boolean),
       });

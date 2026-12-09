@@ -207,7 +207,14 @@ export class MediaStore {
   async importFile(file: string, name: string, origin: MediaRecord["origin"], sourceUrl?: string) {
     const id = this.newId();
     const target = this.targetPath(id, safeName(name));
-    fs.renameSync(file, target);
+    try {
+      fs.renameSync(file, target);
+    } catch (err) {
+      // Temp dirs are often on another filesystem: copy, then remove.
+      if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+      fs.copyFileSync(file, target);
+      fs.rmSync(file, { force: true });
+    }
     return this.register(target, safeName(name), origin, { id, sourceUrl });
   }
 

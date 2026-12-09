@@ -250,6 +250,8 @@ export default function App() {
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const mcpUrl = caps?.mcp ?? `${origin}/mcp`;
+  // Grok / Claude chat connectors: a single URL. With API_TOKEN set, the token goes in the path.
+  const chatConnectorUrl = token.trim() ? `${mcpUrl}/k/${encodeURIComponent(token.trim())}` : mcpUrl;
   const localMcpConfig = JSON.stringify(
     { mcpServers: { 'video-architect': { command: 'npx', args: ['-y', 'github:Barskie/-Video-Architect', 'mcp'], env: { GEMINI_API_KEY: '<your key>' } } } },
     null,
@@ -322,7 +324,17 @@ export default function App() {
                 </button>
               </div>
               <div className="space-y-2">
-                <h3 className="text-[#00FF00] font-black uppercase tracking-widest text-[11px]">REST & discovery</h3>
+                <h3 className="text-[#00FF00] font-black uppercase tracking-widest text-[11px]">Grok & Claude chat</h3>
+                <p className="opacity-70">
+                  Grok: <a className="underline" href="https://grok.com/connectors" target="_blank" rel="noreferrer">grok.com/connectors</a> → New Connector → Custom.
+                  Claude: Settings → Connectors → Add custom connector (also shows up in Claude Code). Paste:
+                </p>
+                <pre className="bg-white/10 p-3 overflow-x-auto font-mono text-[11px]">{chatConnectorUrl}</pre>
+                <button onClick={() => copy('chat', chatConnectorUrl)} className="text-[10px] font-black uppercase flex items-center gap-1 text-[#00FF00]">
+                  {copied === 'chat' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />} Copy connector URL
+                </button>
+                <p className="opacity-70">The server must be on the public internet (not localhost). Keep a URL with a token private.</p>
+                <h3 className="text-[#00FF00] font-black uppercase tracking-widest text-[11px] pt-3">REST & discovery</h3>
                 <ul className="space-y-1 font-mono text-[11px]">
                   <li><a className="underline" href="/api/v1/openapi.json" target="_blank" rel="noreferrer">/api/v1/openapi.json</a> — OpenAPI 3 spec</li>
                   <li><a className="underline" href="/llms.txt" target="_blank" rel="noreferrer">/llms.txt</a> — agent workflow guide</li>
@@ -702,7 +714,11 @@ function RenderPanel(props: {
 }) {
   const { blueprint, caps } = props;
   const rendering = caps?.rendering ?? null;
-  const [opts, setOpts] = useState<RenderOptions>({ voiceover: 'auto', captions: true, titles: true, quality: 'draft', generateBroll: false });
+  const generators = caps?.generators ?? [];
+  const [opts, setOpts] = useState<RenderOptions>({ voiceover: 'auto', captions: true, titles: true, quality: 'draft', generateBroll: false, brollProvider: 'auto', brollKind: 'video' });
+  const chosenGen = (opts.brollProvider === 'auto' || !opts.brollProvider
+    ? generators.find((g) => g.kinds.includes(opts.brollKind ?? 'video'))
+    : generators.find((g) => g.provider === opts.brollProvider)) ?? null;
   const [job, setJob] = useState<RenderView | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -755,7 +771,7 @@ function RenderPanel(props: {
         </h3>
         <span className="text-[10px] font-mono opacity-60">
           {rendering
-            ? `ffmpeg ${rendering.ffmpeg} · voice: ${rendering.voiceover ? rendering.voiceover.provider : 'none'}${rendering.brollGeneration ? ' · Veo on' : ''}`
+            ? `ffmpeg ${rendering.ffmpeg} · voice: ${rendering.voiceover ? rendering.voiceover.provider : 'none'}${generators.length ? ` · B-roll: ${generators.map((g) => g.label).join(', ')}` : ''}`
             : 'ffmpeg not installed on the server'}
         </span>
       </div>
@@ -769,7 +785,7 @@ function RenderPanel(props: {
               <span className={cn(label, 'opacity-60')}>Voiceover</span>
               <select className={input} value={opts.voiceover} onChange={(e) => setOpts({ ...opts, voiceover: e.target.value as RenderOptions['voiceover'] })}>
                 <option value="auto">Auto ({rendering.voiceover?.provider ?? 'none available'})</option>
-                <option value="gemini" disabled={!caps?.aiPlanner}>Gemini voice</option>
+                <option value="gemini" disabled={!caps?.videoUnderstanding}>Gemini voice</option>
                 <option value="system">Computer voice</option>
                 <option value="none">No voiceover</option>
               </select>
@@ -791,9 +807,22 @@ function RenderPanel(props: {
             </div>
             <div className="space-y-1">
               <span className={cn(label, 'opacity-60')}>B-roll</span>
-              <label className={cn('flex items-center gap-2', !rendering.brollGeneration && 'opacity-40')} title={rendering.brollGeneration ? 'Veo generates a clip for every shot without footage (billed by Google per second).' : 'Needs GEMINI_API_KEY'}>
-                <input type="checkbox" disabled={!rendering.brollGeneration} checked={opts.generateBroll} onChange={() => toggle('generateBroll')} /> Generate with Veo
+              <label className={cn('flex items-center gap-2', !generators.length && 'opacity-40')} title={generators.length ? 'Generates a clip or image for every shot without footage (billed by the provider).' : 'Set FAL_KEY, HF_API_KEY_ID/SECRET, OPENROUTER_API_KEY or GEMINI_API_KEY on the server'}>
+                <input type="checkbox" disabled={!generators.length} checked={opts.generateBroll} onChange={() => toggle('generateBroll')} /> Generate missing shots
               </label>
+              {opts.generateBroll && (
+                <div className="space-y-1">
+                  <select aria-label="B-roll provider" className={input} value={opts.brollProvider} onChange={(e) => setOpts({ ...opts, brollProvider: e.target.value as RenderOptions['brollProvider'], brollModel: undefined })}>
+                    <option value="auto">Auto ({generators[0]?.label})</option>
+                    {generators.map((g) => <option key={g.provider} value={g.provider}>{g.label}</option>)}
+                  </select>
+                  <select aria-label="Generate video or images" className={input} value={opts.brollKind} onChange={(e) => setOpts({ ...opts, brollKind: e.target.value as RenderOptions['brollKind'] })}>
+                    <option value="video" disabled={chosenGen ? !chosenGen.kinds.includes('video') : false}>Video clips</option>
+                    <option value="image" disabled={chosenGen ? !chosenGen.kinds.includes('image') : false}>Images (cheaper)</option>
+                  </select>
+                  <input aria-label="Model id" className={input} placeholder={chosenGen?.models[opts.brollKind ?? 'video'] ?? 'model id'} value={opts.brollModel ?? ''} onChange={(e) => setOpts({ ...opts, brollModel: e.target.value || undefined })} />
+                </div>
+              )}
               <p className="text-[10px] opacity-60 leading-snug">Or attach your own clips with <Paperclip className="w-3 h-3 inline" /> on each shot.</p>
             </div>
           </div>
@@ -843,7 +872,7 @@ function RenderPanel(props: {
                 <p className="font-mono">
                   {job.video.width}×{job.video.height} · {job.video.durationSec}s · {(job.video.bytes / 1048576).toFixed(1)}MB
                   {job.voiceover ? ` · voice: ${job.voiceover}` : ''}
-                  {job.generatedClips ? ` · ${job.generatedClips} Veo clips` : ''}
+                  {job.generatedClips ? ` · ${job.generatedClips} generated (${job.generator?.provider ?? 'AI'})` : ''}
                 </p>
                 <a href={`${job.video.downloadUrl}?download=1`} className="inline-flex items-center gap-2 px-3 py-2 border-2 border-black text-[10px] font-black uppercase hover:bg-[#00FF00]">
                   <Download className="w-3 h-3" /> Download MP4

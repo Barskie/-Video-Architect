@@ -20,6 +20,8 @@ export interface RenderJobResult {
   bytes: number;
   voiceover: string | null;
   generatedClips: number;
+  /** Who generated the B-roll, when generateBroll was on. */
+  generator?: { provider: string; model: string };
   segments: { id: string; picture: string; audio: string }[];
   warnings: string[];
 }

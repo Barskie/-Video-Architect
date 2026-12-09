@@ -63,6 +63,7 @@ export interface Capabilities {
     voiceover: { provider: 'gemini' | 'system'; model?: string | null } | null;
     brollGeneration: { provider: string; model?: string } | null;
   } | null;
+  generators?: BrollGenerator[];
   notes?: string;
   modes: string[];
   mcp: string;
@@ -96,6 +97,15 @@ export interface MediaRecord {
   createdAt: string;
 }
 
+export type BrollProvider = 'veo' | 'fal' | 'higgsfield' | 'openrouter';
+
+export interface BrollGenerator {
+  provider: BrollProvider;
+  label: string;
+  kinds: ('video' | 'image')[];
+  models: { video?: string; image?: string };
+}
+
 export interface RenderOptions {
   voiceover?: 'auto' | 'gemini' | 'system' | 'none';
   voice?: string;
@@ -103,6 +113,9 @@ export interface RenderOptions {
   titles?: boolean;
   quality?: 'draft' | 'standard' | 'high';
   generateBroll?: boolean;
+  brollProvider?: 'auto' | BrollProvider;
+  brollModel?: string;
+  brollKind?: 'video' | 'image';
   maxGeneratedClips?: number;
   sourceMedia?: string;
   music?: string;
@@ -120,6 +133,7 @@ export interface RenderView {
   video?: { downloadUrl: string; durationSec: number; width: number; height: number; bytes: number };
   voiceover?: string | null;
   generatedClips?: number;
+  generator?: { provider: string; model: string };
   shots?: { id: string; picture: string; audio: string }[];
   warnings?: string[];
 }

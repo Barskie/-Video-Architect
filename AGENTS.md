@@ -45,6 +45,7 @@ Never commit `.env.local`.
 | Claude Code in this repo | MCP is pre-wired: `.mcp.json` starts the stdio server, tools appear as `video-architect` |
 | Claude Desktop / Cursor / any local MCP client | stdio MCP: `{"command":"npx","args":["-y","github:Barskie/-Video-Architect","mcp"]}` — reads local files |
 | A hosted bot with no shell (Grok API, Claude API, ChatGPT) | **Remote MCP** at `https://<host>/mcp`, or REST (`/api/v1/openapi.json`) |
+| Grok chat, Claude chat (claude.ai → also in Claude Code) | **Custom connector** with URL `https://<host>/mcp/k/<API_TOKEN>` (README → *Grok chat, Claude chat*) |
 | A bot that can only push to git | **Git inbox**: commit a job to `inbox/`, read results from `outbox/` (GitHub Action) |
 
 ## 3. CLI cheat-sheet
@@ -79,7 +80,8 @@ npm run va -- render bp_xxx -o video.mp4                # render an existing blu
 #   --voiceover auto|gemini|system|none  --voice Kore  --quality draft|standard|high
 #   --no-captions  --no-titles  --no-fit (keep planned timing)
 #   --source raw.mov (A-roll footage)  --broll-dir ./clips (<segmentId>.mp4 files)
-#   --generate-broll --max-clips 4 (Veo fills empty shots; costs money)  --music bed.mp3 --music-volume 0.15
+#   --generate-broll --max-clips 4 (generates empty shots; costs money)  --music bed.mp3 --music-volume 0.15
+#   --broll-provider auto|veo|fal|higgsfield|openrouter  --broll-model <id>  --broll-kind video|image
 
 # Your own media
 npm run va -- media add ~/clips/city.mp4                # → med_… (registered in place; --copy to copy it)
@@ -96,7 +98,8 @@ Codes: `AI_UNAVAILABLE` (no key), `AI_FAILED`, `INVALID_VIDEO`, `INVALID_INPUT`,
 upload the file instead), `VOICE_UNAVAILABLE`, `RENDER_FAILED`.
 
 **MCP equivalents:** `make_video {script|video}`, `render_video {blueprintId}`, `get_render {renderId, waitSec}`,
-`add_media {filePath|url|base64}`, `list_media`. Render tools wait up to `waitSec` and otherwise return a
+`add_media {filePath|url|base64}`, `list_media`, `broll_jobs`, `attach_media`, and for chat apps whose user's files
+aren't on the server, `create_upload_link` → send the user the URL → `get_upload`. Render tools wait up to `waitSec` and otherwise return a
 `renderId` to poll. Locally the result has `video.path`; remotely, `video.downloadUrl`.
 
 ## 4. Recommended workflow
@@ -107,9 +110,11 @@ upload the file instead), `VOICE_UNAVAILABLE`, `RENDER_FAILED`.
    - `SEGMENT_TOO_LONG`: split it at a natural phrase.
    - `SCRIPT_MISMATCH`: the AI dropped or rewrote lines. Restore them.
    - `PACE_TOO_FAST`: trim the script or raise `--target`.
-3. **B-roll**: attach the user's clips/images with `attach` (or `edit` with `patch.media`), let Veo fill empty
-   shots with `render --generate-broll`, or `export <id> generation_jsonl` and run each line through any
-   text-to-video model, saving the result as its `outputFile` (`<segmentId>.mp4`) in a `--broll-dir`.
+3. **B-roll**: attach the user's clips/images with `attach` (or `edit` with `patch.media`), let a provider fill empty
+   shots with `render --generate-broll --broll-provider veo|fal|higgsfield|openrouter`, or `export <id> generation_jsonl`
+   and run each line through any text-to-video model, saving the result as its `outputFile` (`<segmentId>.mp4`) in a
+   `--broll-dir`. Over MCP with your own generators (Higgsfield / OpenArt / fal MCPs): `broll_jobs` → generate →
+   `attach_media` with the result URLs. Generation spends the user's credits: ask first.
 4. **Render**: `render <id> -o video.mp4`. Shots without B-roll become captioned title cards, so you always get
    a watchable cut; read `warnings` in the result. For hand-finishing, `export <id> otio|fcpxml|fcp7xml|edl`
    instead (clips point at `<segmentId>.mp4`, so generated media relinks; `--media-prefix` for a folder or CDN).

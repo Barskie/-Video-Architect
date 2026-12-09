@@ -8,7 +8,7 @@ const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
 const DEFAULT_VEO_MODEL = "veo-3.1-fast-generate-preview";
 
 const str = { type: Type.STRING };
-const SCRIPT_SCHEMA = {
+export const SCRIPT_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     title: str,
@@ -90,6 +90,8 @@ export function geminiConfigFromEnv(): GeminiConfig {
 
 export interface Planner {
   available: boolean;
+  /** Who plans scripts: "gemini" (default) or "openrouter". */
+  provider?: string;
   model: string;
   videoModel?: string;
   plan(script: string, settings: ProductionSettings): Promise<BlueprintDraft>;

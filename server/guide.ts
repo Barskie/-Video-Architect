@@ -1,7 +1,7 @@
 import { EXPORT_FORMATS, EXPORT_FORMAT_INFO } from "../src/core";
 
 export const APP_NAME = "Video Architect";
-export const APP_VERSION = "2.2.0";
+export const APP_VERSION = "2.3.0";
 
 /** Agent-facing workflow guide; served as llms.txt and as an MCP resource. */
 export function agentGuide(baseUrl: string): string {
@@ -21,6 +21,16 @@ export function agentGuide(baseUrl: string): string {
 - CLI (clone the repo): \`npm run va -- help\` — see AGENTS.md in the repo
 - Auth: if the server sets API_TOKEN, send \`Authorization: Bearer <token>\` (a bare token or X-API-Key also works).
 - Grok (xAI Responses API): tools: [{"type":"mcp","server_url":"${baseUrl}/mcp","server_label":"video_architect","authorization":"<token>"}]
+- Chat apps (grok.com connectors, claude.ai custom connectors, which also reach Claude Code): add ${baseUrl}/mcp as a custom connector. If the server has an API_TOKEN and the app can't send headers, use ${baseUrl}/mcp/k/<token>.
+
+## In a chat app (no files on the server)
+- The user's files: \`create_upload_link\` → give the user the url → they upload from their phone/computer → \`get_upload\` returns the med_ ids. Or pass an https URL to \`add_media\`.
+- Results: finished videos come back as \`video.downloadUrl\` — share that link.
+
+## More image/video models
+- Server-side: \`render_video\` / \`make_video\` with \`generateBroll: true\` and \`brollProvider\` = veo (GEMINI_API_KEY), fal (FAL_KEY), higgsfield (HF_API_KEY_ID + HF_API_KEY_SECRET) or openrouter (OPENROUTER_API_KEY); \`brollModel\` picks any model that provider hosts; \`brollKind: "image"\` makes stills instead of clips. \`get_capabilities\` lists what this server has configured. Generations cost money.
+- Agent-side (your own MCP connectors, e.g. Higgsfield, OpenArt, fal): \`broll_jobs\` returns every shot that still needs a picture with its prompt, duration and aspect ratio → generate each with your tools → \`attach_media\` with the result URLs → \`render_video\`.
+- Planning: OPENROUTER_API_KEY plans scripts with any OpenRouter model when Gemini isn't set (or PLANNER=openrouter). Video watching still needs Gemini.
 
 ## Recommended agent workflow
 1. **Plan** — one of
@@ -32,7 +42,7 @@ export function agentGuide(baseUrl: string): string {
 4. **Generate** — \`export_blueprint\` with \`generation_jsonl\`: one text-to-video job per line. Save each result as its \`outputFile\` (\`<segmentId>.mp4\`).
 5. **Assemble** — export \`otio\`, \`fcpxml\`, \`fcp7xml\` or \`edl\`. Clips point at the same \`<segmentId>.mp4\` placeholders, so generated media relinks automatically. Use \`mediaPathPrefix\` to point at a folder or CDN.
 6. **Caption** — export \`srt\` / \`vtt\`.
-7. **Render** — \`render_video\`: each shot uses its attached media (\`edit_segments\` patch \`{"media": "med_…"}\` after \`add_media\`), else the A-roll footage, else a captioned card. Narration is voiced (Gemini TTS, or the computer's built-in voice) and shots are re-timed to the voice. \`generateBroll: true\` fills empty shots with Veo clips (paid per second). Returns a job: poll \`get_render\`.
+7. **Render** — \`render_video\`: each shot uses its attached media (\`edit_segments\` patch \`{"media": "med_…"}\` after \`add_media\`), else the A-roll footage, else a captioned card. Narration is voiced (Gemini TTS, or the computer's built-in voice) and shots are re-timed to the voice. \`generateBroll: true\` fills empty shots with generated clips (Veo, fal, Higgsfield or OpenRouter; paid). Returns a job: poll \`get_render\`.
 8. **Review** — \`analyze_video\` task \`review_cut\` (optionally with \`blueprintId\`) scores the rendered edit and returns timestamped fixes. Task \`breakdown\` reverse-engineers a reference video to emulate.
 
 ## Media
@@ -41,7 +51,8 @@ export function agentGuide(baseUrl: string): string {
 - YouTube links work for Gemini to watch, but the renderer needs the actual file: upload your own copy for rough cuts.
 
 ## Requirements
-- GEMINI_API_KEY: AI planning, video watching, Gemini voiceover, Veo B-roll. Without it: offline planning, your own segments, rendering with captions (+ the computer's voice if it has one).
+- GEMINI_API_KEY: AI planning, video watching, Gemini voiceover, Veo B-roll. Optional: OPENROUTER_API_KEY, FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET for more planners and image/video models.
+- Without a Gemini key: offline planning, your own segments, rendering with captions (+ the computer's voice if it has one).
 - ffmpeg: rendering (\`doctor\` CLI command checks the install).
 
 ## Timing model

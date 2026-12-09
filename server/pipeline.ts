@@ -8,6 +8,7 @@ import path from "node:path";
 import { z } from "zod";
 import { ProductionSettingsSchema, type SegmentOperation, type VideoBlueprint } from "../src/core";
 import { FfmpegError, findFfmpeg, FFMPEG_MISSING } from "./ffmpeg";
+import { GENERATOR_IDS, GenError, pickGenerator, pool } from "./generators";
 import type { RenderJobResult, JobUpdate } from "./jobs";
 import { MediaError } from "./media";
 import { renderBlueprint, segmentsMissingVisuals } from "./render";
@@ -30,8 +31,19 @@ export const RenderRequestSchema = z.object({
   generateBroll: z
     .boolean()
     .default(false)
-    .describe("Generate missing B-roll with Veo (needs GEMINI_API_KEY; billed per generated second)."),
-  maxGeneratedClips: z.number().int().min(0).max(60).default(8).describe("Upper bound on Veo clips per render."),
+    .describe("Generate B-roll for shots that have no media (paid: billed by the provider). See brollProvider."),
+  brollProvider: z
+    .enum(["auto", ...GENERATOR_IDS])
+    .default("auto")
+    .describe("Who generates B-roll: veo (GEMINI_API_KEY), fal (FAL_KEY), higgsfield (HF_API_KEY_ID/SECRET), openrouter (OPENROUTER_API_KEY). auto = first configured."),
+  brollModel: z
+    .string()
+    .max(200)
+    .optional()
+    .describe("Provider model id, e.g. fal 'fal-ai/kling-video/v2.5-turbo/pro/text-to-video', Higgsfield 'kling-video/v3.0/pro/text-to-video', OpenRouter 'google/veo-3.1-lite'. Default per provider."),
+  brollKind: z.enum(["video", "image"]).default("video").describe("Generate video clips, or stills (cheaper; animated with a slow push-in)."),
+  brollParams: z.record(z.string(), z.unknown()).optional().describe("Extra model-specific input fields sent to the provider as-is."),
+  maxGeneratedClips: z.number().int().min(0).max(60).default(8).describe("Upper bound on generated clips/images per render."),
   sourceMedia: z.string().max(2000).optional().describe("A-roll footage for rough cuts: media id, https URL or (local only) file path."),
   music: z.string().max(2000).optional().describe("Background music: media id, https URL or (local only) file path."),
   musicVolume: z.number().min(0).max(1).optional(),
@@ -103,39 +115,56 @@ export async function renderPipeline(
     );
   }
 
-  // ---- generated B-roll (Veo)
+  // ---- generated B-roll (Veo, fal.ai, Higgsfield or OpenRouter)
   let generatedClips = 0;
+  let generator: RenderJobResult["generator"];
   if (req.generateBroll) {
-    if (!service.planner.available || !service.planner.generateClip) {
-      throw new ServiceError("generateBroll needs GEMINI_API_KEY (Veo generates the clips).", 503, "AI_UNAVAILABLE");
+    let gen;
+    try {
+      gen = pickGenerator(service.generators(), req.brollProvider, req.brollKind);
+    } catch (err) {
+      throw new ServiceError(err instanceof Error ? err.message : String(err), 503, "AI_UNAVAILABLE");
     }
+    generator = { provider: gen.id, model: req.brollModel || gen.models[req.brollKind] || gen.id };
     const missing = segmentsMissingVisuals(bp, req.brollDir, false)
       .filter((s) => s.broll && s.sourceInSec === null)
       .slice(0, req.maxGeneratedClips);
-    const ops: SegmentOperation[] = [];
-    const aspect = (bp.settings.aspectRatio === "16:9" || bp.settings.aspectRatio === "21:9" ? "16:9" : "9:16") as "16:9" | "9:16";
+    const ar = bp.settings.aspectRatio;
+    const aspect = ar === "16:9" || ar === "21:9" ? "16:9" : ar === "1:1" ? "1:1" : "9:16";
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "va-gen-"));
     let done = 0;
-    for (const seg of missing) {
-      update({ stage: "broll", progress: done / Math.max(1, missing.length) * 0.4, message: `Generating B-roll ${done + 1}/${missing.length} with Veo` });
-      const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "va-veo-")), `${seg.id}.mp4`);
-      try {
-        await service.planner.generateClip(seg.generationPrompt, {
-          aspectRatio: aspect,
-          durationSec: seg.durationSec <= 4 ? 4 : seg.durationSec <= 6 ? 6 : 8,
-          negativePrompt: seg.negativePrompt,
-          outputPath: tmp,
-        });
-        const rec = await service.media.importFile(tmp, `${seg.id}.mp4`, "generated", seg.generationPrompt.slice(0, 500));
-        ops.push({ op: "update", segmentId: seg.id, patch: { media: rec.id } });
-        generatedClips++;
-      } catch (err) {
-        warnings.push(`${seg.id}: B-roll generation failed (${err instanceof Error ? err.message : err}); used a card.`);
-      } finally {
-        fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
-      }
-      done++;
+    update({ stage: "broll", progress: 0, message: `Generating ${missing.length} B-roll ${req.brollKind}s with ${gen.label}` });
+    try {
+      const results = await pool(missing, Number(process.env.GEN_CONCURRENCY) || 3, async (seg) => {
+        try {
+          const out = await gen.generate({
+            prompt: seg.generationPrompt || seg.visualConcept || seg.segment,
+            kind: req.brollKind,
+            aspectRatio: aspect,
+            durationSec: seg.durationSec,
+            negativePrompt: seg.negativePrompt,
+            model: req.brollModel,
+            params: req.brollParams,
+            outputBase: path.join(tmpRoot, seg.id),
+            signal: ctx.signal,
+          });
+          const rec = await service.media.importFile(out.path, `${seg.id}${path.extname(out.path)}`, "generated", seg.generationPrompt.slice(0, 500));
+          return { op: "update", segmentId: seg.id, patch: { media: rec.id } } as SegmentOperation;
+        } catch (err) {
+          const why = err instanceof GenError || err instanceof Error ? err.message : String(err);
+          warnings.push(`${seg.id}: B-roll generation failed (${why}); used a card.`);
+          return null;
+        } finally {
+          done++;
+          update({ stage: "broll", progress: (done / Math.max(1, missing.length)) * 0.4, message: `B-roll ${done}/${missing.length} (${gen.label})` });
+        }
+      });
+      const ops = results.filter((o): o is SegmentOperation => Boolean(o));
+      generatedClips = ops.length;
+      if (ops.length) bp = service.editSegments(bp.id, ops);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-    if (ops.length) bp = service.editSegments(bp.id, ops);
   }
 
   // ---- voiceover
@@ -215,6 +244,7 @@ export async function renderPipeline(
     bytes: result.bytes,
     voiceover: voiceover ? provider : null,
     generatedClips,
+    ...(generator ? { generator } : {}),
     segments: result.segments.map((s) => ({ id: s.id, picture: s.picture, audio: s.audio })),
     warnings: [...warnings, ...result.warnings],
   };

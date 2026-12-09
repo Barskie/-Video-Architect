@@ -29,6 +29,8 @@ Once an agent can reach this repo (setup below), plain requests work:
 > *"Cut `~/Movies/raw-interview.mov` down to a 45-second short with captions."*
 >
 > *"Make a video from this script, generate the B-roll with Veo, and send me the download link."*
+>
+> *(in Grok or Claude chat)* *"Make a 30s reel from this script. Generate the B-roll with Higgsfield, then give me the link."*
 
 Behind the scenes that is one command:
 
@@ -46,6 +48,7 @@ Or one MCP call: `make_video {script | video}` → `video.path` / `video.downloa
 | **Node.js 20+** | everything | — |
 | **ffmpeg** | rendering MP4s | planning and timeline exports still work. `npm install` tries to fetch one automatically; otherwise `brew install ffmpeg` · `sudo apt install ffmpeg` · `winget install ffmpeg` |
 | **`GEMINI_API_KEY`** | AI shot planning, **watching video**, Gemini voiceover, Veo B-roll | offline planning, your own segments, rendering with captions, and the computer's built-in voice (macOS `say`, Windows SAPI, Linux `espeak-ng`) |
+| `OPENROUTER_API_KEY`, `FAL_KEY`, `HF_API_KEY_ID` + `HF_API_KEY_SECRET` *(optional)* | more planners and image/video models, see [More models](#more-image-and-video-models) | — |
 
 Put the key in `.env.local` (in a clone) or `~/.video-architect/.env` (npx installs). Check an install with
 `npx -y github:Barskie/-Video-Architect doctor`.
@@ -65,6 +68,25 @@ Sources can be a YouTube link, a public https URL, an upload, or a local file. Y
 renderer needs the actual file, so upload your own copy to render a rough cut.
 
 ## Connect your agent
+
+### Grok chat, Claude chat and Claude Code (remote connector)
+Chat apps reach tools through a **remote MCP connector**, which is a public URL. Run the server somewhere public
+([Deploy](#deploy)), or tunnel your own computer, and always set `API_TOKEN`:
+```bash
+API_TOKEN=pick-a-long-secret npm run dev                 # or: npx -y github:Barskie/-Video-Architect serve
+cloudflared tunnel --url http://localhost:3000            # prints https://<random>.trycloudflare.com
+```
+Your connector URL is then `https://<host>/mcp/k/<API_TOKEN>`. The token sits in the path because chat apps can't
+always send headers; keep that URL private. The web UI's **Agent access** panel shows it with a copy button.
+
+- **Claude (claude.ai, desktop and mobile apps):** *Settings → Connectors → Add custom connector*, paste the URL.
+  Connectors you add on claude.ai also show up in **Claude Code** when you're signed in with the same account. Or add
+  it to Claude Code directly:
+  `claude mcp add --transport http video-architect https://<host>/mcp --header "Authorization: Bearer <API_TOKEN>"`
+- **Grok (grok.com and the apps):** add a custom MCP connector under Grok's connector settings with the same URL.
+- **Your files:** a remote server can't see your phone or computer, so ask the bot for an upload link
+  (*"give me an upload link for my footage"*). It calls `create_upload_link`; you open the page, drop the files in,
+  and the bot picks them up with `get_upload`. Finished videos come back as a `downloadUrl`.
 
 ### Claude Code
 Open this repo in Claude Code. `CLAUDE.md`, `AGENTS.md`, the `video-architect` skill and `.mcp.json` are picked up
@@ -134,10 +156,22 @@ the 📎 button, and press **Render MP4**. The video plays in the page and downl
 
 Production: `npm run build && npm start`. Without cloning: `npx -y github:Barskie/-Video-Architect serve`.
 
+### Deploy
+The `Dockerfile` runs everything (ffmpeg included) on port 8080 and keeps data in `/data`:
+```bash
+docker build -t video-architect .
+docker run -p 8080:8080 -v va-data:/data \
+  -e API_TOKEN=pick-a-long-secret -e APP_URL=https://your-host -e GEMINI_API_KEY=… video-architect
+```
+It works on any container host (Fly.io, Railway, Render, Cloud Run, a VPS). Give it a persistent disk for `/data`,
+or blueprints and videos disappear on restart.
+
 | Endpoint | What |
 |---|---|
 | `/` | Web UI |
 | `/mcp` | MCP server, Streamable HTTP (stateless) |
+| `/mcp/k/<token>` | Same, token in the URL, for chat connectors |
+| `/upload/<id>` | Upload page from `create_upload_link` (expires, no token needed) |
 | `/api/v1` | REST API (spec at `/api/v1/openapi.json`) |
 | `/renders/<id>.mp4` | Finished videos (unguessable links, no token needed) |
 | `/llms.txt` | Agent workflow guide |
@@ -154,11 +188,44 @@ Each shot gets:
 Options:
 - `voiceover auto|gemini|system|none`, `voice` (e.g. Gemini `Kore`, `Puck`), `voiceStyle`
 - `captions`, `titles`, `quality draft|standard|high` (540p fast preview or 1080p)
-- `generateBroll` + `maxGeneratedClips` (Veo; Google bills per generated second)
+- `generateBroll` + `maxGeneratedClips`, with `brollProvider` (`veo`, `fal`, `higgsfield`, `openrouter`), `brollModel` and `brollKind` (`video` or `image`). Providers bill per generation.
 - `music` + `musicVolume`, `sourceMedia` (footage)
 - locally only: `brollDir`, `outputPath`
 
 Frame counts match the blueprint exactly.
+
+## More image and video models
+
+Video Architect plans the edit; any image or video model can fill the shots. There are two ways.
+
+**1. The server generates them.** Add a provider key and render with `generateBroll`:
+
+| Provider | Keys | Default models (override with `brollModel` or the env vars in `.env.example`) |
+|---|---|---|
+| Google Veo | `GEMINI_API_KEY` | Veo 3.1 Fast |
+| [fal.ai](https://fal.ai/models) | `FAL_KEY` | `fal-ai/veo3.1/fast` (video), `fal-ai/nano-banana-2` (image); any fal model id works, e.g. Kling, Seedance, Flux |
+| [Higgsfield API](https://cloud.higgsfield.ai) | `HF_API_KEY_ID` + `HF_API_KEY_SECRET` | `kling-video/v3.0/pro/text-to-video`, `higgsfield-ai/soul/v2/standard` |
+| [OpenRouter](https://openrouter.ai) | `OPENROUTER_API_KEY` | `google/veo-3.1-lite` (video), `bytedance-seed/seedream-4.5` (image) |
+
+```bash
+npm run va -- render bp_xxx -o video.mp4 --generate-broll --broll-provider fal --broll-model fal-ai/kling-video/v2.1/master/text-to-video
+npm run va -- make script.txt -o video.mp4 --generate-broll --broll-provider higgsfield --broll-kind image
+```
+MCP: `render_video {blueprintId, generateBroll: true, brollProvider: "openrouter"}`. `get_capabilities` and
+`npm run va -- doctor` list what's configured. `BROLL_PROVIDER` sets the default.
+
+OpenRouter also **plans scripts**: with `OPENROUTER_API_KEY` and no Gemini key, `analyze_script` uses
+`OPENROUTER_MODEL` (default `openrouter/auto`). `PLANNER=openrouter` prefers it even when Gemini is set. Watching
+video still needs Gemini.
+
+**2. Your agent generates them with its own connectors** (Higgsfield MCP, OpenArt MCP, fal MCP, or any other):
+1. `broll_jobs {blueprintId}` lists every shot without a picture, with a ready-to-use prompt, duration and aspect ratio.
+2. The agent generates each shot with its tools, using your Higgsfield/OpenArt plan and credits.
+3. `attach_media {blueprintId, items: [{segmentId, media: "<result url>"}]}` downloads the results onto the shots.
+4. `render_video` makes the MP4.
+
+In Claude or Grok chat, add the Higgsfield or OpenArt connector next to Video Architect and ask:
+*"Plan this script with Video Architect, make the B-roll with Higgsfield, attach it and render."*
 
 ### CLI
 ```bash
@@ -180,6 +247,8 @@ npm run va -- media add ~/music/bed.mp3                           # register med
 | `make_video` | **Script or footage → finished MP4** in one call |
 | `render_video` / `get_render` | Render a blueprint (background job; `waitSec` blocks) / check on it |
 | `add_media` / `list_media` | Add footage, B-roll, images, music (`filePath` locally, `url`, or `base64`) |
+| `create_upload_link` / `get_upload` | Upload page for the user's own files (chat apps) / what's been uploaded |
+| `broll_jobs` / `attach_media` | Shots that need pictures, with prompts / attach generated media URLs to shots |
 | `analyze_script` | Script → timed blueprint (`mode`: auto / ai / heuristic) |
 | `analyze_video` | Gemini watches a video: `plan_edit`, `review_cut`, `breakdown` |
 | `create_blueprint_from_segments` | Bring your own LLM: submit segments; the server does timing, defaults, links, QA |
@@ -211,7 +280,9 @@ curl -X POST 'localhost:3000/api/v1/media?name=raw.mov' -H 'content-type: video/
 ## Security
 
 - `GEMINI_API_KEY` stays on the server, never in the browser.
-- Set `API_TOKEN` before exposing the app; `/api/*` and `/mcp` then need `Authorization: Bearer …`. Finished videos are served at unguessable `/renders/<id>.mp4` links so players and bots can fetch them; treat those links like share links.
+- Set `API_TOKEN` before exposing the app; `/api/*` and `/mcp` then need `Authorization: Bearer …` (or the token in the URL: `/mcp/k/<token>` or `?key=`). URLs with the token are secrets, so don't share them. Finished videos are served at unguessable `/renders/<id>.mp4` links so players and bots can fetch them; treat those links like share links.
+- Upload links (`/upload/<id>`) are unguessable, expire (24 h by default, 7 days at most), take at most 50 files, and only add files; nobody can read the library through them.
+- Provider keys (fal, Higgsfield, OpenRouter) stay on the server. Generations spend credits, so cap them with `maxGeneratedClips`.
 - Rate limits apply to all calls, and more tightly to AI, video and render calls.
 - URLs must be https; private/internal addresses are refused on every redirect; downloads and uploads are size-capped (`MAX_VIDEO_MB`, `MAX_UPLOAD_MB`).
 - Local file paths only work in the CLI and the stdio MCP server. A web server never reads paths unless you set `ALLOW_LOCAL_FILES=true`, and only do that on your own computer.

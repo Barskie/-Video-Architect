@@ -1,7 +1,7 @@
 {
   "name": "video-architect",
   "private": true,
-  "version": "2.2.0",
+  "version": "2.3.0",
   "type": "module",
   "bin": {
     "video-architect": "bin/video-architect.mjs"

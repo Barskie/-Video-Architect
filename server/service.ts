@@ -25,11 +25,13 @@ import os from "node:os";
 import path from "node:path";
 import { findFfmpeg } from "./ffmpeg";
 import { LlmError, type Planner } from "./gemini";
+import { configuredGenerators, type MediaGenerator } from "./generators";
 import { JobQueue, type RenderJob } from "./jobs";
 import { MediaError, MediaStore } from "./media";
 import { makeVideoPipeline, renderPipeline, type MakeVideoRequest, type RenderRequest } from "./pipeline";
 import { findFont } from "./render";
 import { BlueprintStore } from "./store";
+import { UploadLinks } from "./uploads";
 import { VideoInputError, describeSource, isYouTubeUrl, type PlanEditResult, type VideoInput } from "./video";
 import { systemVoiceEngine } from "./voice";
 
@@ -56,23 +58,34 @@ export class ServiceError extends Error {
 export class ArchitectService {
   readonly media: MediaStore;
   readonly jobs: JobQueue;
+  readonly uploads: UploadLinks;
+  private readonly generatorOverride?: MediaGenerator[];
 
   constructor(
     readonly store: BlueprintStore,
     readonly planner: Planner,
-    opts: { media?: MediaStore; jobs?: JobQueue } = {},
+    opts: { media?: MediaStore; jobs?: JobQueue; uploads?: UploadLinks; generators?: MediaGenerator[] } = {},
   ) {
+    this.generatorOverride = opts.generators;
     const tmp = opts.media && opts.jobs ? "" : fs.mkdtempSync(path.join(os.tmpdir(), "video-architect-"));
     this.media = opts.media ?? new MediaStore(path.join(tmp, "media"));
     this.jobs = opts.jobs ?? new JobQueue(path.join(tmp, "renders"));
+    this.uploads = opts.uploads ?? new UploadLinks(this.media.dir);
+  }
+
+  /** B-roll generators this server has keys for (Veo, fal.ai, Higgsfield, OpenRouter). */
+  generators(): MediaGenerator[] {
+    return this.generatorOverride ?? configuredGenerators(this.planner);
   }
 
   capabilities() {
     const video = this.planner.available && Boolean(this.planner.watch);
     const ff = findFfmpeg();
     const voice = this.planner.available && this.planner.speak ? "gemini" : systemVoiceEngine() ? "system" : null;
+    const gens = this.generators().map((g) => ({ provider: g.id, label: g.label, kinds: g.kinds, models: g.models }));
+    const gemini = Boolean(this.planner.watch);
     return {
-      aiPlanner: this.planner.available ? { provider: "gemini", model: this.planner.model } : null,
+      aiPlanner: this.planner.available ? { provider: this.planner.provider ?? "gemini", model: this.planner.model } : null,
       modes: this.planner.available ? ["auto", "ai", "heuristic"] : ["auto", "heuristic"],
       videoUnderstanding: video
         ? { provider: "gemini", model: this.planner.videoModel ?? this.planner.model, tasks: ["plan_edit", "review_cut", "breakdown"] }
@@ -83,13 +96,17 @@ export class ArchitectService {
             h264: ff.h264,
             captions: ff.drawtext && Boolean(findFont()),
             voiceover: voice ? { provider: voice, model: voice === "gemini" ? this.planner.ttsModel : systemVoiceEngine() } : null,
-            brollGeneration: this.planner.available && this.planner.generateClip ? { provider: "veo", model: this.planner.veoModel } : null,
+            brollGeneration: gens[0] ? { provider: gens[0].provider, model: gens[0].models.video ?? gens[0].models.image } : null,
           }
         : null,
+      generators: gens,
       notes: [
-        this.planner.available
+        gemini
           ? undefined
-          : "GEMINI_API_KEY is not set: AI script planning, video watching, Gemini voiceover and Veo B-roll are disabled. Heuristic planning, your own segments and rendering still work.",
+          : this.planner.available
+            ? "GEMINI_API_KEY is not set: video watching, Gemini voiceover and Veo are disabled (scripts are planned via OpenRouter)."
+            : "GEMINI_API_KEY is not set: AI script planning, video watching, Gemini voiceover and Veo B-roll are disabled. Heuristic planning, your own segments and rendering still work. (OPENROUTER_API_KEY also enables AI script planning.)",
+        gens.length ? undefined : "No B-roll generator configured: set FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET, OPENROUTER_API_KEY or GEMINI_API_KEY to generate clips, or attach your own media.",
         ff ? undefined : "ffmpeg not found: install it (or set FFMPEG_PATH) to render MP4s. Planning and timeline exports still work.",
       ]
         .filter(Boolean)
@@ -293,13 +310,13 @@ export class ArchitectService {
     const extraQa: QaIssue[] = [];
 
     if (mode === "ai" && !this.planner.available) {
-      throw new ServiceError("AI mode requested but GEMINI_API_KEY is not configured. Use mode=heuristic or submit segments directly.", 503, "AI_UNAVAILABLE");
+      throw new ServiceError("AI mode requested but AI planning is not configured (set GEMINI_API_KEY or OPENROUTER_API_KEY). Use mode=heuristic or submit segments directly.", 503, "AI_UNAVAILABLE");
     }
 
     if (mode !== "heuristic" && this.planner.available) {
       try {
         draft = await this.planner.plan(script, settings);
-        source = "gemini";
+        source = this.planner.provider === "openrouter" ? "openrouter" : "gemini";
         const coverage = scriptCoverage(script, draft.segments.map((s) => s.segment).join(" "));
         if (coverage < 0.9) {
           extraQa.push({
