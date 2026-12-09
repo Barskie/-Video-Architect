@@ -20,9 +20,20 @@ import {
   type VideoReview,
   type VideoTask,
 } from "../src/core";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { findFfmpeg } from "./ffmpeg";
 import { LlmError, type Planner } from "./gemini";
-import { VideoInputError, describeSource, type PlanEditResult, type VideoInput } from "./video";
+import { JobQueue, type RenderJob } from "./jobs";
+import { MediaError, MediaStore } from "./media";
+import { makeVideoPipeline, renderPipeline, type MakeVideoRequest, type RenderRequest } from "./pipeline";
+import { findFont } from "./render";
 import { BlueprintStore } from "./store";
+import { VideoInputError, describeSource, isYouTubeUrl, type PlanEditResult, type VideoInput } from "./video";
+import { systemVoiceEngine } from "./voice";
+
+export type VideoSource = VideoInput | { kind: "media"; id: string };
 
 export type AnalyzeMode = "auto" | "ai" | "heuristic";
 
@@ -43,23 +54,109 @@ export class ServiceError extends Error {
 }
 
 export class ArchitectService {
+  readonly media: MediaStore;
+  readonly jobs: JobQueue;
+
   constructor(
     readonly store: BlueprintStore,
     readonly planner: Planner,
-  ) {}
+    opts: { media?: MediaStore; jobs?: JobQueue } = {},
+  ) {
+    const tmp = opts.media && opts.jobs ? "" : fs.mkdtempSync(path.join(os.tmpdir(), "video-architect-"));
+    this.media = opts.media ?? new MediaStore(path.join(tmp, "media"));
+    this.jobs = opts.jobs ?? new JobQueue(path.join(tmp, "renders"));
+  }
 
   capabilities() {
     const video = this.planner.available && Boolean(this.planner.watch);
+    const ff = findFfmpeg();
+    const voice = this.planner.available && this.planner.speak ? "gemini" : systemVoiceEngine() ? "system" : null;
     return {
       aiPlanner: this.planner.available ? { provider: "gemini", model: this.planner.model } : null,
       modes: this.planner.available ? ["auto", "ai", "heuristic"] : ["auto", "heuristic"],
       videoUnderstanding: video
         ? { provider: "gemini", model: this.planner.videoModel ?? this.planner.model, tasks: ["plan_edit", "review_cut", "breakdown"] }
         : null,
-      notes: this.planner.available
-        ? undefined
-        : "GEMINI_API_KEY is not set: AI script planning and all video watching are disabled. Heuristic planning and agent-supplied segments still work.",
+      rendering: ff
+        ? {
+            ffmpeg: ff.version,
+            h264: ff.h264,
+            captions: ff.drawtext && Boolean(findFont()),
+            voiceover: voice ? { provider: voice, model: voice === "gemini" ? this.planner.ttsModel : systemVoiceEngine() } : null,
+            brollGeneration: this.planner.available && this.planner.generateClip ? { provider: "veo", model: this.planner.veoModel } : null,
+          }
+        : null,
+      notes: [
+        this.planner.available
+          ? undefined
+          : "GEMINI_API_KEY is not set: AI script planning, video watching, Gemini voiceover and Veo B-roll are disabled. Heuristic planning, your own segments and rendering still work.",
+        ff ? undefined : "ffmpeg not found: install it (or set FFMPEG_PATH) to render MP4s. Planning and timeline exports still work.",
+      ]
+        .filter(Boolean)
+        .join(" ") || undefined,
     };
+  }
+
+  // ------------------------------------------------------------ rendering
+
+  /** Starts a background render; poll with getRender / waitRender. */
+  startRender(blueprintId: string, req: RenderRequest, opts: { allowLocalFiles: boolean }): RenderJob {
+    this.get(blueprintId); // 404 early
+    const id = this.jobs.newId();
+    return this.jobs.start(
+      "render",
+      (_job, update) => renderPipeline(this, blueprintId, req, { allowLocalFiles: opts.allowLocalFiles, update, defaultOutput: this.jobs.videoPath(id) }),
+      { blueprintId, id },
+    );
+  }
+
+  /** Starts a background script/footage → finished video job. */
+  startMake(req: MakeVideoRequest, opts: { allowLocalFiles: boolean }): RenderJob {
+    const id = this.jobs.newId();
+    return this.jobs.start(
+      "make",
+      (_job, update) => makeVideoPipeline(this, req, { allowLocalFiles: opts.allowLocalFiles, update, defaultOutput: this.jobs.videoPath(id) }),
+      { id },
+    );
+  }
+
+  /** Synchronous variants for the CLI. */
+  renderNow(blueprintId: string, req: RenderRequest, opts: { allowLocalFiles: boolean; outputPath: string; onProgress?: (m: string) => void }) {
+    return renderPipeline(this, blueprintId, req, {
+      allowLocalFiles: opts.allowLocalFiles,
+      defaultOutput: opts.outputPath,
+      update: (p) => p.message && opts.onProgress?.(p.message),
+    });
+  }
+
+  makeNow(req: MakeVideoRequest, opts: { allowLocalFiles: boolean; outputPath: string; onProgress?: (m: string) => void }) {
+    return makeVideoPipeline(this, req, {
+      allowLocalFiles: opts.allowLocalFiles,
+      defaultOutput: opts.outputPath,
+      update: (p) => p.message && opts.onProgress?.(p.message),
+    });
+  }
+
+  getRender(id: string): RenderJob {
+    const job = JobQueue.isValidId(id) ? this.jobs.get(id) : undefined;
+    if (!job) throw new ServiceError(`Render ${id} not found`, 404, "NOT_FOUND");
+    return job;
+  }
+
+  async waitRender(id: string, timeoutMs: number): Promise<RenderJob> {
+    this.getRender(id);
+    return (await this.jobs.wait(id, timeoutMs))!;
+  }
+
+  /** Converts media-library errors into API errors. */
+  async withMedia<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof MediaError) throw new ServiceError(err.message, err.code === "NOT_FOUND" ? 404 : 400, err.code);
+      if (err instanceof VideoInputError) throw new ServiceError(err.message, 400, "INVALID_MEDIA");
+      throw err;
+    }
   }
 
   /**
@@ -68,8 +165,11 @@ export class ArchitectService {
    * breakdown return structured analysis.
    */
   async analyzeVideo(input: {
-    video: VideoInput;
+    video: VideoSource;
     task: VideoTask;
+    /** Where the renderer finds this footage later (media id, path or URL). Derived from `video` when omitted. */
+    sourceRef?: string;
+    sourceName?: string;
     settings?: ProductionSettingsInput;
     title?: string;
     instructions?: string;
@@ -84,6 +184,31 @@ export class ArchitectService {
       );
     }
     const settings = this.settings(input.settings);
+    // Resolve library items, and keep uploads in the library so the cut can be rendered later.
+    let video: VideoInput;
+    let sourceRef = input.sourceRef;
+    let sourceName = input.sourceName;
+    if (input.video.kind === "media") {
+      const id = input.video.id;
+      const { path: file, record } = await this.withMedia(() => this.media.resolve(id, { allowLocalFiles: false }));
+      video = { kind: "file", path: file, mimeType: record?.mimeType };
+      sourceRef ??= id;
+      sourceName ??= record?.name;
+    } else {
+      video = input.video;
+    }
+    if (!sourceRef && input.task === "plan_edit") {
+      if (video.kind === "bytes") {
+        const rec = await this.withMedia(() => this.media.addBuffer((video as { name?: string }).name || "footage.mp4", (video as { data: Buffer }).data, video.mimeType));
+        sourceRef = rec.id;
+        sourceName ??= rec.name;
+      } else if (video.kind === "file") {
+        const rec = await this.withMedia(() => this.media.addLocalFile((video as { path: string }).path));
+        sourceRef = rec.id;
+      } else if (video.kind === "url" && !isYouTubeUrl(video.url)) {
+        sourceRef = video.url;
+      }
+    }
     const blueprintSummary = input.blueprintId
       ? this.get(input.blueprintId)
           .segments.map((s) => `${s.startSec}s-${s.endSec}s: "${s.segment}" — visual: ${s.visualConcept}`)
@@ -93,7 +218,7 @@ export class ArchitectService {
 
     let raw: unknown;
     try {
-      raw = await this.planner.watch(input.video, input.task, settings, {
+      raw = await this.planner.watch(video, input.task, settings, {
         instructions: input.instructions,
         blueprintSummary,
         sampleFps: input.sampleFps,
@@ -131,14 +256,15 @@ export class ArchitectService {
       }));
     if (segments.length === 0) throw new ServiceError("Gemini returned no usable segments for this footage.", 502, "AI_FAILED");
 
-    const src = describeSource(input.video);
+    const src = describeSource(video);
+    if (sourceName) src.name = sourceName;
     const bp = buildBlueprint(
       { title: input.title || plan.title, overallTone: plan.overallTone, segments },
       settings,
       {
         source: "gemini_video",
         script: segments.map((s) => s.segment).join(" "),
-        sourceMedia: { ...src, durationSec: plan.sourceDurationSec },
+        sourceMedia: { ...src, durationSec: plan.sourceDurationSec, ref: sourceRef },
       },
     );
     bp.qa.push(

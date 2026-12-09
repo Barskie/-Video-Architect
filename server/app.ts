@@ -18,7 +18,9 @@ import {
   segmentToDraft,
 } from "../src/core";
 import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
-import { createMcpServer, summarize } from "./mcp";
+import { JobQueue } from "./jobs";
+import { createMcpServer, renderView, summarize } from "./mcp";
+import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
 import { buildOpenApi } from "./openapi";
 import { ArchitectService, ServiceError } from "./service";
 import { VideoInputError, guessMime, parseVideoInput } from "./video";
@@ -31,6 +33,11 @@ export interface AppConfig {
   aiRateLimitPerMinute: number;
   trustProxy: boolean;
   maxUploadMb: number;
+  /**
+   * Let HTTP/MCP callers use local file paths. Only for a server running on
+   * your own computer — never enable on a public deployment.
+   */
+  allowLocalFiles: boolean;
 }
 
 export function appConfigFromEnv(): AppConfig {
@@ -47,6 +54,7 @@ export function appConfigFromEnv(): AppConfig {
     aiRateLimitPerMinute: Number(process.env.AI_RATE_LIMIT_PER_MINUTE) || 20,
     trustProxy: process.env.TRUST_PROXY === "true",
     maxUploadMb: Number(process.env.MAX_UPLOAD_MB) || 200,
+    allowLocalFiles: process.env.ALLOW_LOCAL_FILES === "true",
   };
 }
 
@@ -185,6 +193,24 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     res.type("text/plain").send(`User-agent: *\nAllow: /\nAllow: /llms.txt\nAllow: /api/v1/openapi.json\n\n# Agents: see ${baseUrl(req)}/llms.txt\n`);
   });
 
+  // Finished videos: unguessable capability URLs, so players, browsers and
+  // bots can download them without sending the API token.
+  app.get(
+    "/renders/:file",
+    route((req, res) => {
+      const id = req.params.file.replace(/\.mp4$/, "");
+      if (!JobQueue.isValidId(id)) return sendError(res, 404, "NOT_FOUND", "No such video.");
+      const job = service.jobs.get(id);
+      if (!job || job.status !== "done" || !job.result || !fs.existsSync(job.result.path)) {
+        return sendError(res, 404, "NOT_FOUND", job ? `Render is ${job.status}.` : "No such video.");
+      }
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      if (req.query.download) res.setHeader("Content-Disposition", `attachment; filename="${id}.mp4"`);
+      res.type("video/mp4");
+      res.sendFile(path.resolve(job.result.path));
+    }),
+  );
+
   // ------------------------------------------------------------- MCP
 
   app.post(
@@ -198,7 +224,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
         }
       }
       // Stateless: a fresh server + transport per request; state lives in the store.
-      const server = createMcpServer(service, baseUrl(req));
+      const server = createMcpServer(service, baseUrl(req), { allowLocalFiles: config.allowLocalFiles });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on("close", () => {
         void transport.close();
@@ -274,14 +300,16 @@ export function createApp(service: ArchitectService, config: AppConfig) {
       }
       const isUpload = Buffer.isBuffer(req.body);
       const q = req.query as Record<string, string | undefined>;
-      const body = VideoBody.parse(
+      const body = VideoBody.extend({ mediaId: z.string().max(100).optional() }).parse(
         isUpload
           ? { ...q, settings: q.settings ? JSON.parse(q.settings) : undefined }
           : req.body,
       );
       let video;
       try {
-        video = isUpload
+        video = body.mediaId
+          ? { kind: "media" as const, id: body.mediaId }
+          : isUpload
           ? {
               kind: "bytes" as const,
               data: req.body as Buffer,
@@ -293,9 +321,114 @@ export function createApp(service: ArchitectService, config: AppConfig) {
         if (err instanceof VideoInputError) throw new ServiceError(err.message, 400, "INVALID_VIDEO");
         throw err;
       }
-      if (video.kind === "bytes" && video.data.length === 0) throw new ServiceError("Uploaded video is empty.", 400, "INVALID_VIDEO");
+      if (video.kind === "bytes" && (video as { data: Buffer }).data.length === 0) throw new ServiceError("Uploaded video is empty.", 400, "INVALID_VIDEO");
       const result = await service.analyzeVideo({ ...body, video });
       res.status(result.task === "plan_edit" ? 201 : 200).json(result);
+    }),
+  );
+
+  // ---------------------------------------------------------- media
+
+  // Upload: send the raw file as the body (any video/image/audio type) with ?name=file.mp4,
+  // or JSON {url} / {base64, name}. Streams to disk, so large footage is fine.
+  api.post(
+    "/media",
+    route(async (req, res) => {
+      const maxBytes = config.maxUploadMb * 1024 * 1024;
+      if (req.is("application/json")) {
+        const body = z
+          .object({ url: z.string().max(2000).optional(), base64: z.string().optional(), name: z.string().max(200).optional() })
+          .parse(req.body);
+        const rec = await service.withMedia(async () => {
+          if (body.url) return service.media.addUrl(body.url, maxBytes);
+          if (body.base64 && body.name) return service.media.addBuffer(body.name, Buffer.from(body.base64, "base64"));
+          throw new ServiceError("Send {url} or {base64, name}, or upload the raw file with ?name=.", 400, "INVALID_INPUT");
+        });
+        return res.status(201).json(rec);
+      }
+      const name = String(req.query.name ?? req.get("x-filename") ?? "upload").slice(0, 200);
+      const declared = Number(req.get("content-length") || 0);
+      if (declared > maxBytes) return sendError(res, 413, "PAYLOAD_TOO_LARGE", `Uploads are limited to ${config.maxUploadMb}MB (MAX_UPLOAD_MB).`);
+      const rec = await service.withMedia(() => service.media.addStream(name, req, maxBytes, req.get("content-type")));
+      res.status(201).json(rec);
+    }),
+  );
+  api.get("/media", (req, res) => {
+    const kind = z.enum(["video", "image", "audio", "other"]).optional().parse(req.query.kind);
+    res.json({ media: service.media.list(kind) });
+  });
+  api.get(
+    "/media/:id",
+    route((req, res) => {
+      const rec = service.media.get(req.params.id);
+      if (!rec) return sendError(res, 404, "NOT_FOUND", `Media ${req.params.id} not found`);
+      res.json(rec);
+    }),
+  );
+  api.get(
+    "/media/:id/file",
+    route((req, res) => {
+      const rec = service.media.get(req.params.id);
+      const file = service.media.filePath(req.params.id);
+      if (!rec || !file || !fs.existsSync(file)) return sendError(res, 404, "NOT_FOUND", `Media ${req.params.id} not found`);
+      res.type(rec.mimeType);
+      res.sendFile(path.resolve(file));
+    }),
+  );
+  api.delete(
+    "/media/:id",
+    route((req, res) => {
+      if (!service.media.delete(req.params.id)) return sendError(res, 404, "NOT_FOUND", `Media ${req.params.id} not found`);
+      res.sendStatus(204);
+    }),
+  );
+
+  // ------------------------------------------------------- rendering
+
+  const waitParam = (v: unknown) => Math.min(290, Math.max(0, Number(v) || 0)) * 1000;
+  const renderLimit = (req: Request, res: Response) => {
+    const rl = aiLimiter.check(req.ip ?? "unknown");
+    if (!rl.ok) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      sendError(res, 429, "RATE_LIMITED", "Too many render requests.");
+      return false;
+    }
+    return true;
+  };
+
+  api.post(
+    "/blueprints/:id/render",
+    route(async (req, res) => {
+      if (!renderLimit(req, res)) return;
+      const body = RenderRequestSchema.partial().extend({ waitSec: z.number().min(0).max(290).optional() }).parse(req.body ?? {});
+      const { waitSec, ...opts } = body;
+      const job = service.startRender(req.params.id, opts, { allowLocalFiles: config.allowLocalFiles });
+      const view = await service.waitRender(job.id, waitParam(waitSec));
+      res.status(view.status === "done" ? 201 : 202).json(renderView(view, baseUrl(req), config.allowLocalFiles));
+    }),
+  );
+
+  api.post(
+    "/videos/make",
+    route(async (req, res) => {
+      if (!renderLimit(req, res)) return;
+      const body = MakeVideoSchema.partial().extend({ waitSec: z.number().min(0).max(290).optional() }).parse(req.body ?? {});
+      const { waitSec, ...opts } = body;
+      const job = service.startMake(opts, { allowLocalFiles: config.allowLocalFiles });
+      const view = await service.waitRender(job.id, waitParam(waitSec));
+      res.status(view.status === "done" ? 201 : 202).json(renderView(view, baseUrl(req), config.allowLocalFiles));
+    }),
+  );
+
+  api.get("/renders", (req, res) => {
+    res.json({ renders: service.jobs.list(50).map((j) => renderView(j, baseUrl(req), config.allowLocalFiles)) });
+  });
+
+  api.get(
+    "/renders/:id",
+    route(async (req, res) => {
+      const job = await service.waitRender(req.params.id, waitParam(req.query.waitSec));
+      res.json(renderView(job, baseUrl(req), config.allowLocalFiles));
     }),
   );
 
@@ -446,7 +579,7 @@ function isAnalyzeCall(body: unknown): boolean {
       m &&
       typeof m === "object" &&
       (m as { method?: string }).method === "tools/call" &&
-      ((m as { params?: { name?: string } }).params?.name === "analyze_video" ||
+      (["analyze_video", "make_video", "render_video"].includes(String((m as { params?: { name?: string } }).params?.name)) ||
         ((m as { params?: { name?: string } }).params?.name === "analyze_script" &&
           (m as { params?: { arguments?: { mode?: string } } }).params?.arguments?.mode !== "heuristic")),
   );
@@ -466,5 +599,5 @@ export async function attachFrontend(app: express.Express, root: string, dev: bo
     return;
   }
   app.use(express.static(dist, { index: false, maxAge: "1h" }));
-  app.get(/^(?!\/(api|mcp)\b).*/, (_req, res) => res.sendFile(path.join(dist, "index.html")));
+  app.get(/^(?!\/(api|mcp|renders)\b).*/, (_req, res) => res.sendFile(path.join(dist, "index.html")));
 }

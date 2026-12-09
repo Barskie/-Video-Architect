@@ -1,17 +1,22 @@
 import { EXPORT_FORMATS, EXPORT_FORMAT_INFO } from "../src/core";
 
 export const APP_NAME = "Video Architect";
-export const APP_VERSION = "2.1.0";
+export const APP_VERSION = "2.2.0";
 
 /** Agent-facing workflow guide; served as llms.txt and as an MCP resource. */
 export function agentGuide(baseUrl: string): string {
   return `# ${APP_NAME}
 
-> Turns a video script — or raw footage that Gemini watches (frames + audio) — into a frame-accurate production blueprint: 2-4s visual segments, a 3-5s hook, stock/meme search links, text-to-video prompts, audio cues, and NLE timelines (EDL, FCP7 XML, FCPXML, OTIO) plus captions and batch-generation manifests.
+> Script or raw footage in, finished MP4 out. Plans 2-4s shots with a 3-5s hook (Gemini, or offline), lets Gemini WATCH footage (frames + audio) to cut a rough edit, voices the narration, fills B-roll (your clips, or Veo), burns in captions and renders with ffmpeg. Also exports NLE timelines (EDL, FCP7 XML, FCPXML, OTIO), captions and text-to-video manifests.
+
+## Fastest path: get a video back
+- MCP: \`make_video\` with \`script\` (narration) or \`video\` (raw footage) → returns a render job; when \`status\` is \`done\`, \`video.downloadUrl\` (and \`video.path\` on a local server) is the MP4. Poll \`get_render\` with \`waitSec\`.
+- REST: \`POST ${baseUrl}/api/v1/videos/make\` {"script":"…","waitSec":120}
+- CLI: \`npx -y github:Barskie/-Video-Architect make script.txt -o video.mp4\` (or \`make footage.mp4\`)
 
 ## Access
 - MCP (Streamable HTTP): ${baseUrl}/mcp
-- MCP (stdio): \`npx tsx server/mcp-stdio.ts\` from the repo
+- MCP (stdio, on your computer — reads local files, renders locally): \`npx -y github:Barskie/-Video-Architect mcp\` (or \`npm run mcp\` in a clone)
 - REST API: ${baseUrl}/api/v1 — OpenAPI at ${baseUrl}/api/v1/openapi.json
 - CLI (clone the repo): \`npm run va -- help\` — see AGENTS.md in the repo
 - Auth: if the server sets API_TOKEN, send \`Authorization: Bearer <token>\` (a bare token or X-API-Key also works).
@@ -27,9 +32,17 @@ export function agentGuide(baseUrl: string): string {
 4. **Generate** — \`export_blueprint\` with \`generation_jsonl\`: one text-to-video job per line. Save each result as its \`outputFile\` (\`<segmentId>.mp4\`).
 5. **Assemble** — export \`otio\`, \`fcpxml\`, \`fcp7xml\` or \`edl\`. Clips point at the same \`<segmentId>.mp4\` placeholders, so generated media relinks automatically. Use \`mediaPathPrefix\` to point at a folder or CDN.
 6. **Caption** — export \`srt\` / \`vtt\`.
-7. **Review** — \`analyze_video\` task \`review_cut\` (optionally with \`blueprintId\`) scores the rendered edit and returns timestamped fixes. Task \`breakdown\` reverse-engineers a reference video to emulate.
+7. **Render** — \`render_video\`: each shot uses its attached media (\`edit_segments\` patch \`{"media": "med_…"}\` after \`add_media\`), else the A-roll footage, else a captioned card. Narration is voiced (Gemini TTS, or the computer's built-in voice) and shots are re-timed to the voice. \`generateBroll: true\` fills empty shots with Veo clips (paid per second). Returns a job: poll \`get_render\`.
+8. **Review** — \`analyze_video\` task \`review_cut\` (optionally with \`blueprintId\`) scores the rendered edit and returns timestamped fixes. Task \`breakdown\` reverse-engineers a reference video to emulate.
 
-Video tasks require GEMINI_API_KEY on the server — Gemini is the model that sees the video.
+## Media
+- \`add_media\`: \`filePath\` (local stdio server only), \`url\` (https), or \`base64\` + \`name\` → \`med_…\` id. REST: \`POST /api/v1/media?name=clip.mp4\` with the raw file as the body.
+- Use ids as B-roll (\`segment.media\`), as A-roll (\`sourceMedia\` / \`make_video.video\` / \`analyze_video.mediaId\`) or as \`music\`.
+- YouTube links work for Gemini to watch, but the renderer needs the actual file: upload your own copy for rough cuts.
+
+## Requirements
+- GEMINI_API_KEY: AI planning, video watching, Gemini voiceover, Veo B-roll. Without it: offline planning, your own segments, rendering with captions (+ the computer's voice if it has one).
+- ffmpeg: rendering (\`doctor\` CLI command checks the install).
 
 ## Timing model
 Durations come from narration length (wordsPerMinute), clamped to segmentMinSec, optionally scaled to targetDurationSec, then snapped to whole frames. LLM-provided timestamps are ignored. Set \`durationSec\` on a segment to lock it. Footage-based segments are timed by their source in/out points.

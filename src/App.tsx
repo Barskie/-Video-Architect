@@ -28,6 +28,9 @@ import {
   Lock,
   Film,
   Eye,
+  Clapperboard,
+  Paperclip,
+  X,
 } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -49,7 +52,17 @@ import {
   type VideoReview,
   type VideoTask,
 } from './core';
-import { api, getToken, setToken, type BlueprintSummary, type Capabilities, type VideoAnalysis } from './api';
+import {
+  api,
+  getToken,
+  setToken,
+  type BlueprintSummary,
+  type Capabilities,
+  type MediaRecord,
+  type RenderOptions,
+  type RenderView,
+  type VideoAnalysis,
+} from './api';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -124,6 +137,7 @@ export default function App() {
   const [watching, setWatching] = useState(false);
   const [analysis, setAnalysis] = useState<Exclude<VideoAnalysis, { task: 'plan_edit' }> | null>(null);
   const [footageNotes, setFootageNotes] = useState<string | null>(null);
+  const [media, setMedia] = useState<MediaRecord[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
   const videoFileRef = useRef<HTMLInputElement>(null);
   const { copied, copy } = useCopy();
@@ -132,6 +146,7 @@ export default function App() {
     try {
       setCaps(await api.capabilities());
       setRecent((await api.list()).blueprints);
+      setMedia((await api.listMedia()).media);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -196,6 +211,19 @@ export default function App() {
     void run(() => api.edit(blueprint.id, ops, blueprint.revision));
   };
 
+  const attachMedia = (segmentId: string, file: File | null) => {
+    if (!blueprint) return;
+    void run(async () => {
+      let ref: string | null = null;
+      if (file) {
+        const rec = await api.uploadMedia(file);
+        setMedia((m) => [rec, ...m]);
+        ref = rec.id;
+      }
+      return api.edit(blueprint.id, [{ op: 'update', segmentId, patch: { media: ref } }], blueprint.revision);
+    });
+  };
+
   const retime = () => {
     if (!blueprint) return;
     void run(() => api.retime(blueprint.id, settings, blueprint.revision));
@@ -222,6 +250,11 @@ export default function App() {
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const mcpUrl = caps?.mcp ?? `${origin}/mcp`;
+  const localMcpConfig = JSON.stringify(
+    { mcpServers: { 'video-architect': { command: 'npx', args: ['-y', 'github:Barskie/-Video-Architect', 'mcp'], env: { GEMINI_API_KEY: '<your key>' } } } },
+    null,
+    2,
+  );
   const mcpConfig = useMemo(
     () =>
       JSON.stringify(
@@ -282,6 +315,11 @@ export default function App() {
                 <p className="opacity-70">
                   Claude Code: <code className="text-[#00FF00]">claude mcp add --transport http video-architect {mcpUrl}</code>
                 </p>
+                <p className="opacity-70 pt-2">On your own computer (Claude Desktop, OpenClaw, Cursor, Grok CLI) — reads local files and renders there:</p>
+                <pre className="bg-white/10 p-3 overflow-x-auto font-mono text-[11px] leading-relaxed">{localMcpConfig}</pre>
+                <button onClick={() => copy('mcp-local', localMcpConfig)} className="text-[10px] font-black uppercase flex items-center gap-1 text-[#00FF00]">
+                  {copied === 'mcp-local' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />} Copy local config
+                </button>
               </div>
               <div className="space-y-2">
                 <h3 className="text-[#00FF00] font-black uppercase tracking-widest text-[11px]">REST & discovery</h3>
@@ -598,6 +636,15 @@ export default function App() {
                   <p className="p-3 border-2 border-black bg-[#EFFFEF] text-xs"><b className="uppercase">Gemini watched the footage:</b> {footageNotes}</p>
                 )}
 
+                <RenderPanel
+                  key={`render-${blueprint.id}`}
+                  blueprint={blueprint}
+                  caps={caps}
+                  media={media}
+                  onMediaAdded={(rec) => setMedia((m) => [rec, ...m])}
+                  onBlueprintChanged={() => void run(() => api.get(blueprint.id))}
+                />
+
                 {blueprint.qa.length > 0 && <QaPanel blueprint={blueprint} />}
 
                 <Timeline blueprint={blueprint} />
@@ -619,6 +666,8 @@ export default function App() {
                       busy={busy}
                       canDelete={blueprint.segments.length > 1}
                       onEdit={edit}
+                      mediaName={seg.media ? (media.find((m) => m.id === seg.media)?.name ?? seg.media) : null}
+                      onAttach={(file) => attachMedia(seg.id, file)}
                       copied={copied === seg.id}
                       onCopy={() => copy(seg.id, seg.generationPrompt)}
                     />
@@ -636,11 +685,182 @@ export default function App() {
           transition={{ duration: 20, repeat: Infinity, ease: 'linear' }}
           className="flex gap-12 text-[10px] font-black uppercase tracking-[0.5em]"
         >
-          <span>VIDEO ARCHITECT // MCP READY // OTIO · FCPXML · EDL · XML // FRAME-ACCURATE TIMING // TEXT-TO-VIDEO MANIFESTS // AGENT API</span>
-          <span>VIDEO ARCHITECT // MCP READY // OTIO · FCPXML · EDL · XML // FRAME-ACCURATE TIMING // TEXT-TO-VIDEO MANIFESTS // AGENT API</span>
+          <span>VIDEO ARCHITECT // SCRIPT OR FOOTAGE IN, MP4 OUT // MCP READY // OTIO · FCPXML · EDL · XML // FRAME-ACCURATE TIMING // VOICEOVER · B-ROLL · CAPTIONS // AGENT API</span>
+          <span>VIDEO ARCHITECT // SCRIPT OR FOOTAGE IN, MP4 OUT // MCP READY // OTIO · FCPXML · EDL · XML // FRAME-ACCURATE TIMING // VOICEOVER · B-ROLL · CAPTIONS // AGENT API</span>
         </motion.div>
       </footer>
     </div>
+  );
+}
+
+function RenderPanel(props: {
+  blueprint: VideoBlueprint;
+  caps: Capabilities | null;
+  media: MediaRecord[];
+  onMediaAdded: (rec: MediaRecord) => void;
+  onBlueprintChanged: () => void;
+}) {
+  const { blueprint, caps } = props;
+  const rendering = caps?.rendering ?? null;
+  const [opts, setOpts] = useState<RenderOptions>({ voiceover: 'auto', captions: true, titles: true, quality: 'draft', generateBroll: false });
+  const [job, setJob] = useState<RenderView | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const footageRef = useRef<HTMLInputElement>(null);
+  const alive = useRef(true);
+  useEffect(() => () => void (alive.current = false), []);
+
+  const needsFootage = blueprint.segments.some((s) => s.sourceInSec !== null);
+  const footage = opts.sourceMedia ?? blueprint.sourceMedia?.ref;
+  const footageName = footage ? (props.media.find((m) => m.id === footage)?.name ?? blueprint.sourceMedia?.name ?? footage) : null;
+  const running = job?.status === 'queued' || job?.status === 'running';
+  const cards = blueprint.segments.filter((s) => !s.media && !(s.sourceInSec !== null && footage)).length;
+
+  const start = async () => {
+    setErr(null);
+    try {
+      let view = await api.render(blueprint.id, opts);
+      setJob(view);
+      while (alive.current && (view.status === 'queued' || view.status === 'running')) {
+        view = await api.getRender(view.id, 20);
+        if (alive.current) setJob(view);
+      }
+      if (view.status === 'done' && view.blueprintRevision !== blueprint.revision) props.onBlueprintChanged();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const uploadFootage = async (file: File) => {
+    setUploading(true);
+    setErr(null);
+    try {
+      const rec = await api.uploadMedia(file);
+      props.onMediaAdded(rec);
+      setOpts((o) => ({ ...o, sourceMedia: rec.id }));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const toggle = (key: 'captions' | 'titles' | 'generateBroll') => setOpts((o) => ({ ...o, [key]: !o[key] }));
+
+  return (
+    <section className={cn(card, 'p-4 md:p-6 space-y-4')}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="text-sm font-black uppercase tracking-widest flex items-center gap-2">
+          <Clapperboard className="w-4 h-4" /> Render video
+        </h3>
+        <span className="text-[10px] font-mono opacity-60">
+          {rendering
+            ? `ffmpeg ${rendering.ffmpeg} · voice: ${rendering.voiceover ? rendering.voiceover.provider : 'none'}${rendering.brollGeneration ? ' · Veo on' : ''}`
+            : 'ffmpeg not installed on the server'}
+        </span>
+      </div>
+
+      {!rendering ? (
+        <p className="text-xs">Install ffmpeg where the server runs (macOS: <code>brew install ffmpeg</code>, Ubuntu: <code>sudo apt install ffmpeg</code>), then reload.</p>
+      ) : (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+            <label className="space-y-1 block">
+              <span className={cn(label, 'opacity-60')}>Voiceover</span>
+              <select className={input} value={opts.voiceover} onChange={(e) => setOpts({ ...opts, voiceover: e.target.value as RenderOptions['voiceover'] })}>
+                <option value="auto">Auto ({rendering.voiceover?.provider ?? 'none available'})</option>
+                <option value="gemini" disabled={!caps?.aiPlanner}>Gemini voice</option>
+                <option value="system">Computer voice</option>
+                <option value="none">No voiceover</option>
+              </select>
+            </label>
+            <label className="space-y-1 block">
+              <span className={cn(label, 'opacity-60')}>Quality</span>
+              <select className={input} value={opts.quality} onChange={(e) => setOpts({ ...opts, quality: e.target.value as RenderOptions['quality'] })}>
+                <option value="draft">Draft · 540p fast</option>
+                <option value="standard">Standard · 1080p</option>
+                <option value="high">High · 1080p slow</option>
+              </select>
+            </label>
+            <div className="space-y-1">
+              <span className={cn(label, 'opacity-60')}>Text</span>
+              <div className="flex flex-col gap-1">
+                <label className="flex items-center gap-2"><input type="checkbox" checked={opts.captions} onChange={() => toggle('captions')} /> Captions</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={opts.titles} onChange={() => toggle('titles')} /> On-screen text</label>
+              </div>
+            </div>
+            <div className="space-y-1">
+              <span className={cn(label, 'opacity-60')}>B-roll</span>
+              <label className={cn('flex items-center gap-2', !rendering.brollGeneration && 'opacity-40')} title={rendering.brollGeneration ? 'Veo generates a clip for every shot without footage (billed by Google per second).' : 'Needs GEMINI_API_KEY'}>
+                <input type="checkbox" disabled={!rendering.brollGeneration} checked={opts.generateBroll} onChange={() => toggle('generateBroll')} /> Generate with Veo
+              </label>
+              <p className="text-[10px] opacity-60 leading-snug">Or attach your own clips with <Paperclip className="w-3 h-3 inline" /> on each shot.</p>
+            </div>
+          </div>
+
+          {needsFootage && (
+            <div className="flex flex-wrap items-center gap-2 text-xs p-2 border-2 border-dashed border-black">
+              <span className={cn(label, 'opacity-60')}>A-roll footage:</span>
+              <span className="font-mono truncate max-w-[220px]">{footageName ?? 'none — shots will be cards'}</span>
+              <input ref={footageRef} type="file" accept="video/*" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) void uploadFootage(f); e.target.value = ''; }} />
+              <button onClick={() => footageRef.current?.click()} disabled={uploading} className="px-2 py-1 border-2 border-black text-[10px] font-black uppercase hover:bg-[#00FF00] flex items-center gap-1">
+                {uploading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Upload className="w-3 h-3" />} {footage ? 'Replace' : 'Upload footage'}
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              onClick={() => void start()}
+              disabled={running || uploading}
+              className="px-5 py-3 bg-[#00FF00] border-2 border-black text-xs font-black uppercase flex items-center gap-2 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)] active:translate-y-0.5 disabled:opacity-50"
+            >
+              {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clapperboard className="w-4 h-4" />}
+              {running ? 'Rendering…' : job?.status === 'done' ? 'Render again' : 'Render MP4'}
+            </button>
+            {cards > 0 && !opts.generateBroll && (
+              <span className="text-[10px] opacity-60">{cards} of {blueprint.segments.length} shots have no footage yet and render as captioned cards.</span>
+            )}
+          </div>
+
+          {running && job && (
+            <div className="space-y-1" role="status" aria-live="polite">
+              <div className="h-3 border-2 border-black bg-white">
+                <div className="h-full bg-black transition-all" style={{ width: `${Math.round(job.progress * 100)}%` }} />
+              </div>
+              <p className="text-[10px] font-mono opacity-70">{job.message}</p>
+            </div>
+          )}
+
+          {(err || job?.status === 'error') && (
+            <p className="p-2 border-2 border-red-600 bg-red-50 text-xs text-red-700">{err ?? job?.error?.message}</p>
+          )}
+
+          {job?.status === 'done' && job.video && (
+            <div className="grid gap-4 md:grid-cols-[minmax(0,320px)_1fr] items-start">
+              <video key={job.id} src={job.video.downloadUrl} controls playsInline className="w-full max-h-[70vh] bg-black border-2 border-black" />
+              <div className="space-y-2 text-xs">
+                <p className="font-mono">
+                  {job.video.width}×{job.video.height} · {job.video.durationSec}s · {(job.video.bytes / 1048576).toFixed(1)}MB
+                  {job.voiceover ? ` · voice: ${job.voiceover}` : ''}
+                  {job.generatedClips ? ` · ${job.generatedClips} Veo clips` : ''}
+                </p>
+                <a href={`${job.video.downloadUrl}?download=1`} className="inline-flex items-center gap-2 px-3 py-2 border-2 border-black text-[10px] font-black uppercase hover:bg-[#00FF00]">
+                  <Download className="w-3 h-3" /> Download MP4
+                </a>
+                {job.warnings && job.warnings.length > 0 && (
+                  <ul className="space-y-1 pt-2">
+                    {job.warnings.map((w, i) => (
+                      <li key={i} className="flex gap-2 text-[11px]"><AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-yellow-600" /> {w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -741,8 +961,11 @@ function SegmentRow(props: {
   copied: boolean;
   onCopy: () => void;
   onEdit: (ops: SegmentOperation[]) => void;
+  mediaName: string | null;
+  onAttach: (file: File | null) => void;
 }) {
   const { seg, index, busy } = props;
+  const attachRef = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({ segment: seg.segment, visualConcept: seg.visualConcept, onScreenText: seg.onScreenText, generationPrompt: seg.generationPrompt, durationSec: '' });
 
@@ -800,7 +1023,30 @@ function SegmentRow(props: {
             SRC {seg.sourceInSec}→{seg.sourceOutSec}s{!seg.broll && ' · on cam'}
           </div>
         )}
+        {props.mediaName && (
+          <div className="text-[9px] font-black uppercase bg-[#00FF00] border border-black px-1 py-0.5 flex items-center gap-1 max-w-[90px]" title={`B-roll: ${props.mediaName}`}>
+            <Film className="w-3 h-3 shrink-0" />
+            <span className="truncate">{props.mediaName}</span>
+            <button aria-label="Remove B-roll" disabled={busy} onClick={() => props.onAttach(null)} className="shrink-0 hover:text-red-600">
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+        <input
+          ref={attachRef}
+          type="file"
+          accept="video/*,image/*"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) props.onAttach(f);
+            e.target.value = '';
+          }}
+        />
         <div className="flex gap-1 pt-2 xl:opacity-0 group-hover:opacity-100 transition-opacity">
+          <button aria-label="Attach B-roll clip or image" title="Attach your own B-roll (video or image)" disabled={busy} onClick={() => attachRef.current?.click()} className="p-1 border-2 border-black bg-white hover:bg-[#00FF00]">
+            <Paperclip className="w-3 h-3" />
+          </button>
           <button aria-label="Edit segment" disabled={busy} onClick={() => setEditing((v) => !v)} className="p-1 border-2 border-black bg-white hover:bg-[#00FF00]">
             <Pencil className="w-3 h-3" />
           </button>

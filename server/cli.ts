@@ -19,7 +19,11 @@ import {
   VideoTaskSchema,
   type ProductionSettingsInput,
 } from "../src/core";
-import { createService } from "./context";
+import { createService, dataHome } from "./context";
+import { findFfmpeg } from "./ffmpeg";
+import { MEDIA_EXTENSIONS, kindFromName } from "./media";
+import type { RenderRequest } from "./pipeline";
+import { findFont } from "./render";
 import { processInbox } from "./inbox";
 import { summarize } from "./mcp";
 import { breakdownToMarkdown, reviewToMarkdown, writeBlueprintBundle } from "./reports";
@@ -28,6 +32,12 @@ import { parseVideoInput } from "./video";
 const HELP = `Video Architect CLI
 
 Usage: npm run va -- <command> [args] [flags]
+   or: npx -y github:Barskie/-Video-Architect <command> [args] [flags]
+
+One step: get a video back
+  make <script.txt|footage.mp4|https-url|->  Plan + voice + render an MP4
+      -o video.mp4  --script "inline text"  --instructions "..." (footage)
+      plus any render and settings flags below
 
 Planning
   analyze <script.txt|->          Plan a script (Gemini if GEMINI_API_KEY set, else heuristic)
@@ -46,11 +56,29 @@ Editing
   retime <id>                     Re-time with new settings (see settings flags)
   delete <id>
 
+Media (local files the renderer can use)
+  media add <file|https-url> [--copy] [--name n]   Add footage/B-roll/image/music → med_ id
+  media list | media rm <med_id>
+  attach <id> <segmentId> <file|url|med_id>   Use this media as the shot's B-roll
+
 Output
+  render <id> [-o video.mp4]      Render the blueprint to an MP4 (ffmpeg)
+      --source footage.mp4   A-roll for rough cuts (defaults to the planned footage)
+      --broll-dir dir        Folder of <segmentId>.mp4/.png clips (e.g. generated B-roll)
+      --voiceover auto|gemini|system|none  --voice Kore  --voice-style "energetic"
+      --no-fit (keep timing instead of fitting shots to the voice)
+      --generate-broll [--max-clips 8]  Veo B-roll for empty shots (paid, needs key)
+      --music track.mp3 [--music-volume 0.12]  --no-captions  --no-titles
+      --quality draft|standard|high
   export <id> <format|all> [-o path]  Formats: ${EXPORT_FORMATS.join(", ")}
       --media-prefix /path/to/media/  --ext mov  --source-media interview.mp4
   inbox [--dir inbox] [--out outbox] [--force]  Process git inbox jobs (see AGENTS.md)
   capabilities                    What this install can do (AI on/off, formats, defaults)
+  doctor                          Check ffmpeg, Gemini key, voice and where data is stored
+
+Servers
+  mcp                             MCP over stdio (for Claude Desktop, OpenClaw, Cursor, Grok CLI...)
+  serve [--port 3000]             Web app + REST API + remote MCP at /mcp
 
 Settings flags (analyze, video, from-segments, import, retime)
   --fps 29.97 --aspect 9:16 --platform tiktok --wpm 170 --target 45
@@ -100,6 +128,23 @@ async function main() {
       "seg-min": { type: "string" },
       "seg-max": { type: "string" },
       model: { type: "string" },
+      script: { type: "string" },
+      source: { type: "string" },
+      "broll-dir": { type: "string" },
+      voiceover: { type: "string" },
+      voice: { type: "string" },
+      "voice-style": { type: "string" },
+      "no-fit": { type: "boolean" },
+      "no-captions": { type: "boolean" },
+      "no-titles": { type: "boolean" },
+      quality: { type: "string" },
+      "generate-broll": { type: "boolean" },
+      "max-clips": { type: "string" },
+      music: { type: "string" },
+      "music-volume": { type: "string" },
+      copy: { type: "boolean" },
+      name: { type: "string" },
+      port: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -128,10 +173,108 @@ async function main() {
     ),
   );
 
+  // Long-running servers.
+  if (command === "mcp") {
+    const { runStdioServer } = await import("./stdio");
+    return runStdioServer(root);
+  }
+  if (command === "serve") {
+    const { startWebServer } = await import("./web");
+    return startWebServer(root, { port: num(f.port) });
+  }
+
   const service = createService(root);
+  const progress = (m: string) => process.stderr.write(`· ${m}\n`);
+  const renderReq: RenderRequest = {
+    voiceover: (f.voiceover as RenderRequest["voiceover"]) ?? "auto",
+    voice: f.voice,
+    voiceStyle: f["voice-style"],
+    fitToVoiceover: !f["no-fit"],
+    captions: !f["no-captions"],
+    titles: !f["no-titles"],
+    quality: (f.quality as RenderRequest["quality"]) ?? "standard",
+    generateBroll: Boolean(f["generate-broll"]),
+    maxGeneratedClips: num(f["max-clips"]),
+    sourceMedia: f.source,
+    music: f.music,
+    musicVolume: num(f["music-volume"]),
+    brollDir: f["broll-dir"],
+  };
+  const defaultVideoPath = (name: string) =>
+    path.resolve("renders", `${name.replace(/[^\w-]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "video"}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}.mp4`);
   const exportOpts = { mediaPathPrefix: f["media-prefix"], mediaExtension: f.ext, sourceMediaName: f["source-media"] };
 
   switch (command) {
+    case "make": {
+      const src = args[0];
+      let script = f.script;
+      let video: string | undefined;
+      if (!script) {
+        if (!src) throw new Error("Usage: make <script.txt|footage.mp4|https-url|-> [-o video.mp4]  (or --script \"...\")");
+        if (src === "-") script = fs.readFileSync(0, "utf8");
+        else if (/^https?:\/\//i.test(src) || src.startsWith("med_")) video = src;
+        else if (MEDIA_EXTENSIONS.includes(path.extname(src).toLowerCase()) && kindFromName(src).kind === "video") video = src;
+        else script = readInput(src);
+      }
+      const outputPath = path.resolve(f.output ?? defaultVideoPath(f.title ?? (src && src !== "-" ? path.parse(src).name : "video")));
+      const result = await service.makeNow(
+        { ...renderReq, script, video, instructions: f.instructions, title: f.title, settings },
+        { allowLocalFiles: true, outputPath, onProgress: progress },
+      );
+      return out({ video: result.path, ...result });
+    }
+
+    case "render": {
+      const id = args[0];
+      if (!id) throw new Error("Usage: render <blueprintId> [-o video.mp4]");
+      const outputPath = path.resolve(f.output ?? defaultVideoPath(service.get(id).title));
+      const result = await service.renderNow(id, renderReq, { allowLocalFiles: true, outputPath, onProgress: progress });
+      return out({ video: result.path, ...result });
+    }
+
+    case "media": {
+      const [sub, target] = args;
+      if (sub === "list") return out({ media: service.media.list() });
+      if (sub === "rm" || sub === "delete") {
+        if (!service.media.delete(target ?? "")) throw Object.assign(new Error(`Media ${target} not found`), { code: "NOT_FOUND" });
+        return out({ deleted: target });
+      }
+      if (sub === "add") {
+        if (!target) throw new Error("Usage: media add <file|https-url> [--copy] [--name n]");
+        const rec = await service.withMedia(() =>
+          /^https?:\/\//i.test(target) ? service.media.addUrl(target) : service.media.addLocalFile(target, { copy: f.copy, name: f.name }),
+        );
+        return out(rec);
+      }
+      throw new Error("Usage: media add|list|rm");
+    }
+
+    case "attach": {
+      const [id, segmentId, ref] = args;
+      if (!id || !segmentId || !ref) throw new Error("Usage: attach <blueprintId> <segmentId> <file|https-url|med_id>");
+      let media = ref;
+      if (!ref.startsWith("med_") && !/^https?:\/\//i.test(ref)) media = (await service.withMedia(() => service.media.addLocalFile(ref))).id;
+      return out(summarize(service.editSegments(id, [{ op: "update", segmentId, patch: { media } }], num(f.rev))));
+    }
+
+    case "doctor": {
+      const caps = service.capabilities();
+      const ff = findFfmpeg();
+      return out({
+        ok: Boolean(ff),
+        dataDir: dataHome(root),
+        ffmpeg: ff ? { path: ff.path, version: ff.version, h264: ff.h264, captions: ff.drawtext ? "drawtext" : ff.ass ? "libass" : null } : null,
+        font: findFont(),
+        gemini: caps.aiPlanner ? { model: caps.aiPlanner.model, video: caps.videoUnderstanding?.model, tts: service.planner.ttsModel, veo: service.planner.veoModel } : null,
+        voiceover: caps.rendering?.voiceover ?? null,
+        hints: [
+          ff ? null : "Install ffmpeg (macOS: brew install ffmpeg · Ubuntu: sudo apt install ffmpeg · Windows: winget install ffmpeg) or set FFMPEG_PATH.",
+          caps.aiPlanner ? null : `Set GEMINI_API_KEY in .env.local (repo) or ${path.join(dataHome(root), ".env")} to turn on AI planning, video watching, voiceover and Veo B-roll.`,
+          caps.rendering?.voiceover ? null : "No voice available: set GEMINI_API_KEY, or install espeak-ng (Linux) for an offline voice.",
+        ].filter(Boolean),
+      });
+    }
+
     case "capabilities":
       return out({ ...service.capabilities(), defaultSettings: ProductionSettingsSchema.parse({}), exportFormats: EXPORT_FORMATS });
 

@@ -1,0 +1,7 @@
+{
+  "type": "script",
+  "title": "Three editing habits",
+  "script": "Your edits feel slow for one reason. You hold every shot too long. Cut on the breath, not the pause. Put the payoff in the first three seconds. And never let a frame sit still for more than four.",
+  "settings": { "platform": "tiktok", "aspectRatio": "9:16", "fps": 30 },
+  "render": { "voiceover": "auto", "quality": "standard", "captions": true, "generateBroll": false }
+}

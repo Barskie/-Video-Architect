@@ -67,6 +67,11 @@ export const SegmentDraftSchema = z.object({
   sourceInSec: z.number().nonnegative().optional().describe("A-roll: start of this segment in the source footage (seconds)."),
   sourceOutSec: z.number().positive().optional().describe("A-roll: end of this segment in the source footage (seconds)."),
   broll: z.boolean().optional().describe("Whether this segment needs a B-roll / generated visual (default true)."),
+  media: z
+    .string()
+    .max(2000)
+    .optional()
+    .describe("B-roll for this shot when rendering: a media id (med_...), a local file path (CLI/stdio only) or an https URL. Video or image."),
   /** Legacy field from v1 of the app. Mapped to generationPrompt. */
   veoPrompt: z.string().optional(),
 });
@@ -101,6 +106,8 @@ export const AssetSegmentSchema = z.object({
   sourceOutSec: z.number().positive().nullable().default(null),
   /** Whether a B-roll / generated visual is placed over this segment. */
   broll: z.boolean().default(true),
+  /** Attached B-roll media (media id, local path or https URL) used by the renderer. */
+  media: z.string().nullable().default(null),
   /** True when the duration was set explicitly and is kept across re-timing. */
   durationLocked: z.boolean(),
   /** HH:MM:SS:FF (non-drop-frame) */
@@ -122,6 +129,10 @@ export const SourceMediaSchema = z.object({
   name: z.string().describe("File name used for the A-roll media in timeline exports, e.g. interview.mp4"),
   url: z.string().optional().describe("Where the footage came from (YouTube/https URL)."),
   durationSec: z.number().nonnegative().optional(),
+  ref: z
+    .string()
+    .optional()
+    .describe("Where the renderer reads the footage: a media id (med_...), local path or https URL."),
 });
 export type SourceMedia = z.infer<typeof SourceMediaSchema>;
 
@@ -163,6 +174,7 @@ export const SegmentPatchSchema = SegmentDraftSchema.partial()
       .nullable()
       .optional()
       .describe("Lock an explicit duration in seconds, or null to unlock and re-time from narration."),
+    media: z.string().max(2000).nullable().optional().describe("Attach B-roll media (media id, path or https URL), or null to detach."),
   });
 export type SegmentPatch = z.infer<typeof SegmentPatchSchema>;
 

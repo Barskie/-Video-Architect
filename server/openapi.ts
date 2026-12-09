@@ -7,6 +7,7 @@ import {
   VideoBlueprintSchema,
 } from "../src/core";
 import { APP_NAME, APP_VERSION } from "./guide";
+import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
 
 const js = (schema: z.ZodType, io: "input" | "output" = "input") =>
   z.toJSONSchema(schema, { io, unrepresentable: "any", target: "openapi-3.0" }) as Record<string, unknown>;
@@ -28,7 +29,9 @@ export function buildOpenApi(baseUrl: string) {
       title: `${APP_NAME} API`,
       version: APP_VERSION,
       description:
-        "Script → frame-accurate video production blueprint. Built for AI agents and AI video editing pipelines. " +
+        "Script or footage in, finished MP4 out: frame-accurate production blueprints, Gemini video understanding, voiceover, " +
+        "B-roll and ffmpeg rendering. Built for AI agents and AI video editing pipelines. Finished videos download from " +
+        "the job's video.downloadUrl (/renders/<id>.mp4, no token needed). " +
         "An MCP server with the same capabilities is available at /mcp (Streamable HTTP).",
     },
     servers: [{ url: `${baseUrl}/api/v1` }],
@@ -40,6 +43,32 @@ export function buildOpenApi(baseUrl: string) {
         SegmentDraft: js(SegmentDraftSchema),
         SegmentOperation: js(SegmentOperationSchema),
         VideoBlueprint: js(VideoBlueprintSchema, "output"),
+        RenderRequest: js(RenderRequestSchema),
+        MakeVideoRequest: js(MakeVideoSchema),
+        RenderJob: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            status: { type: "string", enum: ["queued", "running", "done", "error"] },
+            stage: { type: "string" },
+            progress: { type: "number" },
+            message: { type: "string" },
+            blueprintId: { type: "string" },
+            video: {
+              type: "object",
+              properties: {
+                downloadUrl: { type: "string" },
+                path: { type: "string", description: "Only when the server allows local files" },
+                durationSec: { type: "number" },
+                width: { type: "integer" },
+                height: { type: "integer" },
+                bytes: { type: "integer" },
+              },
+            },
+            warnings: { type: "array", items: { type: "string" } },
+            error: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } },
+          },
+        },
         Error: {
           type: "object",
           properties: { error: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } } },
@@ -161,6 +190,88 @@ export function buildOpenApi(baseUrl: string) {
           ],
           responses: { "200": { description: "File content in the format's MIME type" }, ...errorResponses },
         },
+      },
+      "/videos/analyze": {
+        post: {
+          operationId: "analyzeVideo",
+          summary: "Gemini watches a video: plan_edit (rough cut), review_cut, breakdown",
+          description: "JSON {task, videoUrl|videoBase64|mediaId, ...} or a raw video body (Content-Type video/*) with options in the query string.",
+          requestBody: {
+            required: true,
+            content: {
+              ...json({
+                type: "object",
+                required: ["task"],
+                properties: {
+                  task: { type: "string", enum: ["plan_edit", "review_cut", "breakdown"] },
+                  videoUrl: { type: "string" },
+                  videoBase64: { type: "string" },
+                  mediaId: { type: "string" },
+                  instructions: { type: "string" },
+                  blueprintId: { type: "string" },
+                  sampleFps: { type: "number" },
+                  settings: ref("ProductionSettings"),
+                },
+              }),
+              "video/*": { schema: { type: "string", format: "binary" } },
+            },
+          },
+          responses: { "200": { description: "Review or breakdown" }, "201": { description: "Rough-cut blueprint" }, ...errorResponses },
+        },
+      },
+      "/videos/make": {
+        post: {
+          operationId: "makeVideo",
+          summary: "Script or footage → finished MP4 (plan, voice, B-roll, render) as a background job",
+          requestBody: { required: true, content: json({ allOf: [ref("MakeVideoRequest"), { type: "object", properties: { waitSec: { type: "number" } } }] }) },
+          responses: { "201": { description: "Finished", content: json(ref("RenderJob")) }, "202": { description: "Started — poll /renders/{id}", content: json(ref("RenderJob")) }, ...errorResponses },
+        },
+      },
+      "/blueprints/{id}/render": {
+        post: {
+          operationId: "renderBlueprint",
+          summary: "Render a blueprint to MP4 (background job)",
+          parameters: [idParam],
+          requestBody: { content: json({ allOf: [ref("RenderRequest"), { type: "object", properties: { waitSec: { type: "number" } } }] }) },
+          responses: { "201": { description: "Finished", content: json(ref("RenderJob")) }, "202": { description: "Started — poll /renders/{id}", content: json(ref("RenderJob")) }, ...errorResponses },
+        },
+      },
+      "/renders": { get: { operationId: "listRenders", summary: "Recent render jobs", responses: { "200": { description: "OK" }, ...errorResponses } } },
+      "/renders/{id}": {
+        get: {
+          operationId: "getRender",
+          summary: "Render job status (video.downloadUrl when done)",
+          parameters: [idParam, { name: "waitSec", in: "query", schema: { type: "number", minimum: 0, maximum: 290 }, description: "Block up to this long for the job to finish" }],
+          responses: { "200": { description: "OK", content: json(ref("RenderJob")) }, ...errorResponses },
+        },
+      },
+      "/media": {
+        get: {
+          operationId: "listMedia",
+          summary: "Media library (footage, B-roll, images, music, generated clips)",
+          parameters: [{ name: "kind", in: "query", schema: { type: "string", enum: ["video", "image", "audio", "other"] } }],
+          responses: { "200": { description: "OK" }, ...errorResponses },
+        },
+        post: {
+          operationId: "addMedia",
+          summary: "Upload a file (raw body + ?name=clip.mp4, streamed to disk) or JSON {url} / {base64, name}",
+          parameters: [{ name: "name", in: "query", schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/octet-stream": { schema: { type: "string", format: "binary" } },
+              ...json({ type: "object", properties: { url: { type: "string" }, base64: { type: "string" }, name: { type: "string" } } }),
+            },
+          },
+          responses: { "201": { description: "Media record with its med_ id" }, "413": { description: "Too large" }, ...errorResponses },
+        },
+      },
+      "/media/{id}": {
+        get: { operationId: "getMedia", summary: "Media record", parameters: [idParam], responses: { "200": { description: "OK" }, ...errorResponses } },
+        delete: { operationId: "deleteMedia", summary: "Remove from the library", parameters: [idParam], responses: { "204": { description: "Deleted" }, ...errorResponses } },
+      },
+      "/media/{id}/file": {
+        get: { operationId: "getMediaFile", summary: "Download the media file", parameters: [idParam], responses: { "200": { description: "File" }, ...errorResponses } },
       },
       "/export/{format}": {
         post: {

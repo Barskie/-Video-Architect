@@ -4,165 +4,226 @@
 
 # Video Architect
 
-Turns a video script, or raw footage that **Gemini watches**, into a **frame-accurate production blueprint**: tight 2–4 s visual segments, a 3–5 s hook, stock and meme search links, text-to-video prompts, audio cues, and ready-to-import timelines. People can use the web UI. **AI agents** (Claude, Grok, …) can use the same features over **MCP**, **REST**, a **CLI**, or just **git**.
+**Script or raw footage in, finished MP4 out.** Video Architect plans tight 2–4 s shots with a 3–5 s hook, lets
+**Gemini watch your footage** to cut a rough edit, voices the narration, drops in your B-roll (or generates it with
+Veo), burns in captions and renders the video with ffmpeg. It also exports timelines for Premiere, Resolve,
+Final Cut and OpenTimelineIO if you want to finish the edit by hand.
+
+People use the web UI. **AI agents** (Claude Code, Claude Desktop, Grok, OpenClaw, Codex, Cursor…) use the same
+features over **MCP**, a **CLI**, **REST**, or just **git**.
 
 ```
-script ─────────┐
-                ├─▶ blueprint ─▶ QA + edit ─▶ generate B-roll ─▶ assemble in NLE ─▶ render ─▶ Gemini review_cut ─┐
-raw footage ────┘   (Gemini      (3-5s hook)   (generation_jsonl)  (otio/fcpxml/xml/edl)                          │
- (Gemini watches)    plan_edit)        ▲                                                                          │
-                                       └──────────────────────────── timestamped fixes ◀──────────────────────────┘
+script ──────────┐                                  your clips / images ─┐
+                 ├─▶ plan shots ─▶ QA + edit ─▶ voiceover ─▶ B-roll ──────┴─▶ render MP4 ─▶ Gemini review_cut
+raw footage ─────┘   (3-5s hook)                (Gemini TTS   (Veo, optional)   (ffmpeg,        (timestamped fixes)
+(Gemini watches)                                 or built-in)                   captions)
+                                                         └─▶ or export OTIO / FCPXML / XML / EDL for your editor
 ```
+
+## Tell your AI to make a video
+
+Once an agent can reach this repo (setup below), plain requests work:
+
+> *"Use github.com/Barskie/-Video-Architect to turn `script.txt` into a 9:16 TikTok and give me the MP4."*
+>
+> *"Cut `~/Movies/raw-interview.mov` down to a 45-second short with captions."*
+>
+> *"Make a video from this script, generate the B-roll with Veo, and send me the download link."*
+
+Behind the scenes that is one command:
+
+```bash
+npx -y github:Barskie/-Video-Architect make script.txt -o video.mp4 --platform tiktok
+npx -y github:Barskie/-Video-Architect make raw-interview.mov -o cut.mp4 --instructions "under 45s"
+```
+
+Or one MCP call: `make_video {script | video}` → `video.path` / `video.downloadUrl`.
+
+## What you need
+
+| | Needed for | Without it |
+|---|---|---|
+| **Node.js 20+** | everything | — |
+| **ffmpeg** | rendering MP4s | planning and timeline exports still work. `npm install` tries to fetch one automatically; otherwise `brew install ffmpeg` · `sudo apt install ffmpeg` · `winget install ffmpeg` |
+| **`GEMINI_API_KEY`** | AI shot planning, **watching video**, Gemini voiceover, Veo B-roll | offline planning, your own segments, rendering with captions, and the computer's built-in voice (macOS `say`, Windows SAPI, Linux `espeak-ng`) |
+
+Put the key in `.env.local` (in a clone) or `~/.video-architect/.env` (npx installs). Check an install with
+`npx -y github:Barskie/-Video-Architect doctor`.
 
 ## Why Gemini
 
-Gemini is the only model in this pipeline that **watches video**: it samples the frames and hears the audio,
-so it can pick the best take, spot dead air and jump-cut jank, read on-screen text, and judge whether the hook lands.
-That is why `GEMINI_API_KEY` is needed for any AI planning and for all video features. Without the key, the app
-can still plan scripts heuristically and accept segments your own agent wrote, but nothing can watch the video.
+Gemini is the model in this pipeline that **watches video**: it samples the frames and hears the audio, so it can
+pick the best take, spot dead air and jump-cut jank, read on-screen text, and judge whether the hook lands.
 
 | Video task | What Gemini does | Output |
 |---|---|---|
-| `plan_edit` | Watches raw footage / A-roll, drops dead air, false starts and repeated takes, may move the strongest line up as a cold open | Rough-cut blueprint with **source in/out points**. Timelines get an A-roll track cut from your source file, with B-roll placeholders above it only where a cut-away helps |
-| `review_cut` | Watches your edited video (optionally compared with its blueprint) | Overall and hook scores, average shot length, **timestamped issues with fixes** |
+| `plan_edit` | Watches raw footage / A-roll, drops dead air, false starts and repeated takes, may move the strongest line up as a cold open | Rough-cut blueprint with **source in/out points**, rendered from your footage or exported as an A-roll timeline |
+| `review_cut` | Watches your edited video (optionally against its blueprint) | Overall and hook scores, average shot length, **timestamped issues with fixes** |
 | `breakdown` | Watches a reference / viral video | Shot-by-shot table, hook technique, style notes, replication tips |
 
-Sources can be a YouTube link, a public https video URL, a file upload (UI/REST), or a local file (CLI / stdio MCP).
-`sampleFps` (default 1) trades tokens for tighter cut points.
+Sources can be a YouTube link, a public https URL, an upload, or a local file. YouTube works for watching, but the
+renderer needs the actual file, so upload your own copy to render a rough cut.
 
-## Run locally
+## Connect your agent
 
-**Prerequisites:** Node.js 20+
-
+### Claude Code
+Open this repo in Claude Code. `CLAUDE.md`, `AGENTS.md`, the `video-architect` skill and `.mcp.json` are picked up
+automatically (approve the MCP server once). Or add it to any project:
 ```bash
-npm install
-cp .env.example .env.local   # add GEMINI_API_KEY (optional — offline heuristic mode works without it)
-npm run dev                  # UI + API + MCP on http://localhost:3000
+claude mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp
 ```
 
-Production: `npm run build && npm start`.
-
-| Endpoint | What |
-|---|---|
-| `/` | Web UI |
-| `/mcp` | MCP server, Streamable HTTP (stateless) |
-| `/api/v1` | REST API — spec at `/api/v1/openapi.json` |
-| `/llms.txt` | Agent workflow guide |
-| `/.well-known/mcp.json` | MCP server card for discovery |
-| `/health` | Health + planner status |
-
-## Let Claude or Grok use this repo on their own
-
-| Agent setup | How it uses Video Architect |
-|---|---|
-| **Claude Code** opened in this repo | `CLAUDE.md` + `AGENTS.md` explain the workflow. `.mcp.json` auto-registers the MCP server (approve it once), and the `video-architect` skill in `.claude/skills/` walks Claude through plan → QA → export → review |
-| **Any coding agent with a shell** (Grok Build, Codex, Cursor…) | Point it at `AGENTS.md` and it uses the CLI: `npm run va -- help`. Every command prints JSON |
-| **Grok via the xAI API** | Remote MCP. Deploy the server publicly, then add the tool below |
-| **A bot that can only push to git** | Commit a script or job to `inbox/`. The *Video Architect inbox* GitHub Action writes the results to `outbox/<job>/` and commits them back |
-
-**Grok (xAI Responses API)**. The server must be reachable from the internet:
-```python
-from openai import OpenAI
-client = OpenAI(api_key=XAI_API_KEY, base_url="https://api.x.ai/v1")
-client.responses.create(
-    model="grok-4.7",  # use a current Grok model
-    input="Watch https://youtu.be/... and plan a 45s TikTok rough cut, then give me the OTIO timeline.",
-    tools=[{"type": "mcp", "server_url": "https://your-host/mcp",
-            "server_label": "video_architect", "authorization": "<API_TOKEN>"}],
-)
-```
-
-**Git inbox setup**: add `GEMINI_API_KEY` under *Settings → Secrets and variables → Actions*. Job formats are in
-`AGENTS.md` and `examples/jobs/`. Run it locally with `npm run inbox`.
-
-### CLI
-```bash
-npm run va -- analyze script.txt --platform tiktok
-npm run va -- video "https://youtu.be/ID" --task plan_edit -o out/rough-cut
-npm run va -- video ./final.mp4 --task review_cut --blueprint bp_xxx
-npm run va -- export bp_xxx all -o exports/my-short
-```
-
-## Connect an AI agent
-
-**Claude Code**
-```bash
-claude mcp add --transport http video-architect http://localhost:3000/mcp
-# with auth: --header "Authorization: Bearer $API_TOKEN"
-```
-
-**Claude Desktop / Cursor / any stdio client** (no server needed):
+### Claude Desktop, Cursor and other MCP apps on your computer
+The local (stdio) server reads files on your computer and renders there, so nothing needs uploading:
 ```json
 {
   "mcpServers": {
     "video-architect": {
       "command": "npx",
-      "args": ["tsx", "/absolute/path/to/-Video-Architect/server/mcp-stdio.ts"],
-      "env": { "GEMINI_API_KEY": "..." }
+      "args": ["-y", "github:Barskie/-Video-Architect", "mcp"],
+      "env": { "GEMINI_API_KEY": "your-key" }
     }
   }
 }
 ```
+Claude Desktop: *Settings → Developer → Edit Config* (`claude_desktop_config.json`), then restart it.
 
-**Remote HTTP clients**
-```json
-{ "mcpServers": { "video-architect": { "type": "http", "url": "https://your-host/mcp",
-  "headers": { "Authorization": "Bearer <API_TOKEN>" } } } }
+### OpenClaw
+Add the same stdio server under `mcp.servers` in `~/.openclaw/openclaw.json`, or copy
+`.claude/skills/video-architect/` into your OpenClaw skills folder so it drives the CLI. The
+[OpenClaw docs](https://docs.openclaw.ai) say where your version keeps MCP servers and skills.
+
+### Grok
+- **Grok in a terminal or coding agent:** point it at `AGENTS.md`. It uses the CLI (`npx -y github:Barskie/-Video-Architect …`), or the stdio MCP config above if the client supports MCP.
+- **Grok via the xAI API:** remote MCP. Deploy the server publicly with `API_TOKEN` set, then:
+```python
+from openai import OpenAI
+client = OpenAI(api_key=XAI_API_KEY, base_url="https://api.x.ai/v1")
+client.responses.create(
+    model="grok-4.7",  # use a current Grok model
+    input="Make a 30s vertical video from this script and give me the download link: ...",
+    tools=[{"type": "mcp", "server_url": "https://your-host/mcp",
+            "server_label": "video_architect", "authorization": "<API_TOKEN>"}],
+)
 ```
+A remote server can't see files on your computer. Upload them first (`POST /api/v1/media`, or `add_media` with a
+URL); finished videos come back as a `downloadUrl`.
+
+### Any agent with a shell (Codex, Claw-style agents, CI)
+Point it at `AGENTS.md`. Every CLI command prints JSON:
+```bash
+npx -y github:Barskie/-Video-Architect help
+```
+
+### Bots that can only push to git
+Commit a script (`inbox/my-video.txt`) or a JSON job to `inbox/`. The *Video Architect inbox* GitHub Action plans
+it, **renders `video.mp4`**, and commits everything to `outbox/<job>/` (videos too big to commit go to the run's
+artifacts instead). Add `GEMINI_API_KEY` under *Settings → Secrets and variables → Actions* for AI and voice.
+Job formats are in `AGENTS.md` and `examples/jobs/`.
+
+## Run the web app
+
+```bash
+npm install
+cp .env.example .env.local   # add GEMINI_API_KEY (optional)
+npm run dev                  # UI + API + MCP on http://localhost:3000
+```
+
+Write or paste a script (or have Gemini watch footage), fix the plan, attach your own clips or images to shots with
+the 📎 button, and press **Render MP4**. The video plays in the page and downloads.
+
+Production: `npm run build && npm start`. Without cloning: `npx -y github:Barskie/-Video-Architect serve`.
+
+| Endpoint | What |
+|---|---|
+| `/` | Web UI |
+| `/mcp` | MCP server, Streamable HTTP (stateless) |
+| `/api/v1` | REST API (spec at `/api/v1/openapi.json`) |
+| `/renders/<id>.mp4` | Finished videos (unguessable links, no token needed) |
+| `/llms.txt` | Agent workflow guide |
+| `/.well-known/mcp.json` | MCP server card for discovery |
+| `/health` | Health, AI and renderer status |
+
+## How rendering works
+
+Each shot gets:
+- **Picture:** its attached media (your clip, an image, or a Veo clip), else `<segmentId>.mp4` from a B-roll folder, else the A-roll footage at its source in/out, else a captioned title card. Missing B-roll never blocks you; you always get a watchable cut.
+- **Sound:** the footage's own audio for A-roll shots, otherwise the voiceover. When a voice is used, shots are **re-timed to the real voice length** so picture and narration stay in sync.
+- **Text:** burned-in captions plus the shot's on-screen text (bundled Inter font, OFL).
+
+Options:
+- `voiceover auto|gemini|system|none`, `voice` (e.g. Gemini `Kore`, `Puck`), `voiceStyle`
+- `captions`, `titles`, `quality draft|standard|high` (540p fast preview or 1080p)
+- `generateBroll` + `maxGeneratedClips` (Veo; Google bills per generated second)
+- `music` + `musicVolume`, `sourceMedia` (footage)
+- locally only: `brollDir`, `outputPath`
+
+Frame counts match the blueprint exactly.
+
+### CLI
+```bash
+npm run va -- make script.txt -o video.mp4 --platform tiktok      # script → MP4
+npm run va -- make raw.mov -o cut.mp4 --instructions "under 45s"  # footage → rough cut MP4
+npm run va -- analyze script.txt --platform tiktok                # plan only
+npm run va -- attach bp_xxx seg_002 ~/clips/city.mp4              # your B-roll on a shot
+npm run va -- render bp_xxx -o video.mp4 --generate-broll         # render (Veo fills the gaps)
+npm run va -- video ./final.mp4 --task review_cut --blueprint bp_xxx
+npm run va -- export bp_xxx all -o exports/my-short               # timelines, captions, shot list
+npm run va -- media add ~/music/bed.mp3                           # register media → med_…
+```
+`npm run va --` and `npx -y github:Barskie/-Video-Architect` are interchangeable.
 
 ### MCP tools
 
 | Tool | Purpose |
 |---|---|
-| `get_capabilities` | Planner status, default settings, export formats |
+| `make_video` | **Script or footage → finished MP4** in one call |
+| `render_video` / `get_render` | Render a blueprint (background job; `waitSec` blocks) / check on it |
+| `add_media` / `list_media` | Add footage, B-roll, images, music (`filePath` locally, `url`, or `base64`) |
 | `analyze_script` | Script → timed blueprint (`mode`: auto / ai / heuristic) |
 | `analyze_video` | Gemini watches a video: `plan_edit`, `review_cut`, `breakdown` |
-| `create_blueprint_from_segments` | Bring-your-own-LLM: submit segments, server does timing, defaults, links, QA |
-| `import_blueprint` | Import v2 JSON or legacy v1 blueprints |
-| `get_blueprint` / `list_blueprints` | Read (`view: summary` keeps context small) |
-| `edit_segments` | Atomic batch of update / insert / delete / move / split, with `expectedRevision` |
-| `retime_blueprint` | Conform to new fps, aspect, pace, `targetDurationSec`, model |
-| `export_blueprint` | Any export format, returned as an embedded resource |
-| `delete_blueprint` | Remove |
-
-Resources are `video-architect://guide`, `blueprint://{id}` and `blueprint://{id}/export/{format}`. The prompt is `produce_video_blueprint`.
+| `create_blueprint_from_segments` | Bring your own LLM: submit segments; the server does timing, defaults, links, QA |
+| `edit_segments` | Atomic update / insert / delete / move / split, including `patch.media` to attach B-roll |
+| `retime_blueprint` | Conform to new fps, aspect, pace, `targetDurationSec` |
+| `export_blueprint` | OTIO, FCPXML, FCP7 XML, EDL, SRT/VTT, CSV, Markdown, generation JSONL |
+| `get_blueprint` / `list_blueprints` / `import_blueprint` / `delete_blueprint` / `get_capabilities` | The rest |
 
 ### REST quick start
 ```bash
-curl -X POST localhost:3000/api/v1/blueprints/analyze -H 'content-type: application/json' \
-  -d '{"script":"Stop scrolling. This changes everything.","settings":{"platform":"tiktok","fps":29.97}}'
-curl localhost:3000/api/v1/blueprints/<id>/export/otio
+curl -X POST localhost:3000/api/v1/videos/make -H 'content-type: application/json' \
+  -d '{"script":"Stop scrolling. This changes everything.","settings":{"platform":"tiktok"},"waitSec":120}'
+# → {"status":"done","video":{"downloadUrl":"http://localhost:3000/renders/rnd_….mp4",…}}
+
+curl -X POST 'localhost:3000/api/v1/media?name=raw.mov' -H 'content-type: video/quicktime' --data-binary @raw.mov
+# → {"id":"med_…",…}   then POST /api/v1/videos/make {"video":"med_…","instructions":"under 45s"}
 ```
 
 ## Built for AI video-editing workflows
 
-- **3–5 s hook window.** The hook is the opening `hookMinSec`–`hookMaxSec` (default 3–5 s). It can be one shot or several fast cuts, and every segment inside it is marked `isHook`. `HOOK_TOO_LONG` fires if the hook runs past `hookMaxSec`.
-- **A-roll + B-roll timelines.** Blueprints planned from footage keep each segment's source in/out. OTIO, FCP7 XML and FCPXML get an A-roll video track and audio track cut from the source file, with B-roll placeholders above them. The EDL becomes the A-roll rough cut.
-- **Frame-accurate timing.** Durations come from narration length (`wordsPerMinute`), clamped to the segment bounds, optionally fitted to `targetDurationSec`, then snapped to whole frames. The server ignores timestamps the LLM writes. Supported rates: 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps (NTSC handled exactly).
-- **Stable segment IDs and revisions.** Edits keep IDs, so agents and the NLE stay in sync. `expectedRevision` blocks lost updates when several agents edit the same blueprint.
-- **Auto-relink.** Timeline exports point at `<segmentId>.mp4` placeholders, and `generation_jsonl` names each job's `outputFile` the same way. Generate the clips, drop them in a folder (`mediaPathPrefix`), and the timeline relinks.
-- **QA checks.** `HOOK_TOO_LONG`, `SEGMENT_TOO_LONG`, `SCRIPT_MISMATCH` (the LLM dropped lines), `PACE_TOO_FAST`, `REPEATED_VISUAL`, `AI_FALLBACK`, `CUT_FROM_SOURCE` (what Gemini removed from footage).
-- **Resilient planning.** Gemini calls retry with backoff, have a timeout, and are validated against a schema. In `auto` mode a failed AI call falls back to the deterministic planner.
-- **Safe output.** XML is escaped, CSV is hardened against formula injection, EDL text is reduced to ASCII, and search links are built from the queries instead of trusting LLM-written URLs.
-
-### Export formats
-`json` · `edl` (CMX3600) · `fcp7xml` (Premiere / Resolve) · `fcpxml` 1.10 (Final Cut / Resolve) · `otio` (OpenTimelineIO) · `srt` · `vtt` · `csv` · `markdown` · `generation_jsonl`
+- **3–5 s hook window.** The hook is the opening `hookMinSec`–`hookMaxSec` (default 3–5 s). It can be one shot or several fast cuts; `HOOK_TOO_LONG` fires if it runs long.
+- **A-roll + B-roll.** Footage-based blueprints keep source in/out points. The renderer cuts the real footage; OTIO / FCP7 XML / FCPXML get an A-roll track with B-roll above it; the EDL is the A-roll rough cut.
+- **Frame-accurate timing.** Integer frames everywhere; 23.976, 24, 25, 29.97, 30, 50, 59.94, 60 fps (NTSC exact). LLM timestamps are ignored.
+- **Stable IDs and revisions.** `expectedRevision` blocks lost updates when several agents edit one blueprint.
+- **Auto-relink.** Timelines point at `<segmentId>.mp4`, matching `generation_jsonl` output names and the renderer's B-roll folder.
+- **QA checks.** `HOOK_TOO_LONG`, `SEGMENT_TOO_LONG`, `SCRIPT_MISMATCH`, `PACE_TOO_FAST`, `REPEATED_VISUAL`, `AI_FALLBACK`, `CUT_FROM_SOURCE`.
+- **Resilient AI.** Gemini calls retry with backoff and are schema-validated; `auto` mode falls back to the offline planner. Voice clips are cached, so re-renders don't pay for them again.
 
 ## Security
 
-- `GEMINI_API_KEY` is read only by the server and is **not** bundled into the browser (v1 shipped it to the client).
-- Set `API_TOKEN` before exposing the app publicly. `/api/*` and `/mcp` then require `Authorization: Bearer …`. Discovery docs stay public.
-- Per-IP rate limits apply to all calls (`RATE_LIMIT_PER_MINUTE`) and, more tightly, to AI and video calls (`AI_RATE_LIMIT_PER_MINUTE`).
-- Video URLs must be https. The server refuses private or internal addresses (checked on every redirect) and caps download size (`MAX_VIDEO_MB`). Local `filePath` inputs work only in the CLI and stdio MCP, never over HTTP.
+- `GEMINI_API_KEY` stays on the server, never in the browser.
+- Set `API_TOKEN` before exposing the app; `/api/*` and `/mcp` then need `Authorization: Bearer …`. Finished videos are served at unguessable `/renders/<id>.mp4` links so players and bots can fetch them; treat those links like share links.
+- Rate limits apply to all calls, and more tightly to AI, video and render calls.
+- URLs must be https; private/internal addresses are refused on every redirect; downloads and uploads are size-capped (`MAX_VIDEO_MB`, `MAX_UPLOAD_MB`).
+- Local file paths only work in the CLI and the stdio MCP server. A web server never reads paths unless you set `ALLOW_LOCAL_FILES=true`, and only do that on your own computer.
 
 ## Development
 
 ```bash
-npm test        # vitest: core timing/exporters, service, REST, MCP (in-memory + HTTP)
+npm test        # vitest: timing, exporters, service, REST, MCP, rendering (needs ffmpeg)
 npm run lint    # tsc --noEmit
-npm run mcp     # stdio MCP server
-npm run va -- help   # CLI
-npm run inbox   # process inbox/ → outbox/
+npm run va -- doctor
 ```
 
-Layout: `src/core/` holds the shared, framework-free model, timing and exporters (used by the UI, API, MCP and CLI). `server/` holds Express, MCP, Gemini (`gemini.ts`, `video.ts`), the CLI, the inbox processor and the store. `src/App.tsx` is the UI.
+Layout: `src/core/` holds the shared model, timing and exporters. `server/` holds Express (`app.ts`), MCP (`mcp.ts`),
+Gemini (`gemini.ts`, `video.ts`), rendering (`render.ts`, `pipeline.ts`, `voice.ts`, `ffmpeg.ts`), the media library
+(`media.ts`), render jobs (`jobs.ts`), the CLI and the inbox processor. `src/App.tsx` is the UI.

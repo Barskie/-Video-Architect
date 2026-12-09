@@ -57,6 +57,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 export interface Capabilities {
   aiPlanner: { provider: string; model: string } | null;
   videoUnderstanding: { provider: string; model: string; tasks: VideoTask[] } | null;
+  rendering: {
+    ffmpeg: string;
+    captions: boolean;
+    voiceover: { provider: 'gemini' | 'system'; model?: string | null } | null;
+    brollGeneration: { provider: string; model?: string } | null;
+  } | null;
   notes?: string;
   modes: string[];
   mcp: string;
@@ -75,6 +81,47 @@ export interface VideoOptions {
   blueprintId?: string;
   sampleFps?: number;
   settings: ProductionSettingsInput;
+}
+
+export interface MediaRecord {
+  id: string;
+  name: string;
+  kind: 'video' | 'image' | 'audio' | 'other';
+  mimeType: string;
+  bytes: number;
+  durationSec: number | null;
+  width: number | null;
+  height: number | null;
+  origin: 'upload' | 'file' | 'url' | 'generated';
+  createdAt: string;
+}
+
+export interface RenderOptions {
+  voiceover?: 'auto' | 'gemini' | 'system' | 'none';
+  voice?: string;
+  captions?: boolean;
+  titles?: boolean;
+  quality?: 'draft' | 'standard' | 'high';
+  generateBroll?: boolean;
+  maxGeneratedClips?: number;
+  sourceMedia?: string;
+  music?: string;
+}
+
+export interface RenderView {
+  id: string;
+  status: 'queued' | 'running' | 'done' | 'error';
+  stage: string;
+  progress: number;
+  message: string;
+  blueprintId?: string;
+  blueprintRevision?: number;
+  error?: { code: string; message: string };
+  video?: { downloadUrl: string; durationSec: number; width: number; height: number; bytes: number };
+  voiceover?: string | null;
+  generatedClips?: number;
+  shots?: { id: string; picture: string; audio: string }[];
+  warnings?: string[];
 }
 
 export interface BlueprintSummary {
@@ -113,6 +160,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ operations, expectedRevision }),
     }),
+  uploadMedia: (file: File) =>
+    request<MediaRecord>(`/media?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      body: file,
+      headers: { 'content-type': file.type || 'application/octet-stream' },
+    }),
+  listMedia: () => request<{ media: MediaRecord[] }>('/media'),
+  render: (id: string, opts: RenderOptions) =>
+    request<RenderView>(`/blueprints/${encodeURIComponent(id)}/render`, { method: 'POST', body: JSON.stringify(opts) }),
+  getRender: (id: string, waitSec = 0) => request<RenderView>(`/renders/${encodeURIComponent(id)}?waitSec=${waitSec}`),
   retime: (id: string, settings: ProductionSettingsInput, expectedRevision: number) =>
     request<VideoBlueprint>(`/blueprints/${encodeURIComponent(id)}/retime`, {
       method: "POST",

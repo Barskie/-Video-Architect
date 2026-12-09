@@ -5,26 +5,45 @@ Humans: see README.md.
 
 Video Architect turns a **script** or **video footage** into a frame-accurate edit plan ("blueprint"):
 2-4 s visual segments, a 3-5 s hook, B-roll ideas, stock/meme search links, text-to-video prompts,
-and timelines for Premiere / Resolve / Final Cut / OpenTimelineIO.
+and timelines for Premiere / Resolve / Final Cut / OpenTimelineIO. It also **renders the finished MP4**
+(voiceover, captions, your B-roll or Veo clips, A-roll cut from footage) with ffmpeg.
+
+**Fastest path when the user wants a video back:**
+
+```bash
+npx -y github:Barskie/-Video-Architect make script.txt -o video.mp4 --platform tiktok   # no clone needed
+npm run va -- make ./raw-footage.mov -o cut.mp4 --instructions "under 45s"            # inside a clone
+```
+
+Then give the user the MP4 path (or, from a remote server, `video.downloadUrl`).
 
 ## 1. Setup (once per checkout)
 
 ```bash
 npm ci
 cp .env.example .env.local   # then set GEMINI_API_KEY=... in .env.local
-npm run va -- capabilities   # check: aiPlanner / videoUnderstanding should be non-null
+npm run va -- doctor         # checks Node, ffmpeg, Gemini key, voice engines
 ```
+
+No clone? Every command also runs as `npx -y github:Barskie/-Video-Architect <command>`; data then lives in
+`~/.video-architect` (key in `~/.video-architect/.env`).
+
+**ffmpeg** renders videos. `npm install` fetches a static build when it can; otherwise install it
+(`brew install ffmpeg`, `sudo apt install ffmpeg`, `winget install ffmpeg`) or set `FFMPEG_PATH`.
 
 **GEMINI_API_KEY matters.** Gemini is the model that *watches* video (frames + audio), so every video
 task needs it. Without a key you still get heuristic script planning and can submit your own segments,
-but there is no AI planning and no video understanding. Never commit `.env.local`.
+and render with the computer's built-in voice, but there is no AI planning, no video understanding, no Gemini voice and no Veo.
+Never commit `.env.local`.
 
 ## 2. Pick an interface
 
 | You are… | Use |
 |---|---|
-| An agent with a shell in this repo (Claude Code, Grok Build, Codex) | **CLI**: `npm run va -- <command>` — JSON on stdout |
+| An agent with a shell in this repo (Claude Code, Grok Build, Codex, OpenClaw) | **CLI**: `npm run va -- <command>` — JSON on stdout |
+| An agent with a shell and no clone | **CLI via npx**: `npx -y github:Barskie/-Video-Architect <command>` |
 | Claude Code in this repo | MCP is pre-wired: `.mcp.json` starts the stdio server, tools appear as `video-architect` |
+| Claude Desktop / Cursor / any local MCP client | stdio MCP: `{"command":"npx","args":["-y","github:Barskie/-Video-Architect","mcp"]}` — reads local files |
 | A hosted bot with no shell (Grok API, Claude API, ChatGPT) | **Remote MCP** at `https://<host>/mcp`, or REST (`/api/v1/openapi.json`) |
 | A bot that can only push to git | **Git inbox**: commit a job to `inbox/`, read results from `outbox/` (GitHub Action) |
 
@@ -52,13 +71,33 @@ npm run va -- retime bp_xxx --fps 25 --aspect 9:16 --target 45
 # Deliver
 npm run va -- export bp_xxx all -o exports/my-short     # every format
 npm run va -- export bp_xxx otio -o my-short.otio
+
+# Get an MP4 back
+npm run va -- make script.txt -o video.mp4              # script → plan → voice → render, one step
+npm run va -- make raw.mov -o cut.mp4                   # footage → Gemini rough cut → render
+npm run va -- render bp_xxx -o video.mp4                # render an existing blueprint
+#   --voiceover auto|gemini|system|none  --voice Kore  --quality draft|standard|high
+#   --no-captions  --no-titles  --no-fit (keep planned timing)
+#   --source raw.mov (A-roll footage)  --broll-dir ./clips (<segmentId>.mp4 files)
+#   --generate-broll --max-clips 4 (Veo fills empty shots; costs money)  --music bed.mp3 --music-volume 0.15
+
+# Your own media
+npm run va -- media add ~/clips/city.mp4                # → med_… (registered in place; --copy to copy it)
+npm run va -- media list
+npm run va -- attach bp_xxx seg_002 ~/clips/city.mp4    # file, https URL or med_… on one shot
 ```
 
 Operations for `edit`: `update {segmentId, patch}`, `insert {afterSegmentId?, segment}`, `delete {segmentId}`,
 `move {segmentId, toIndex}`, `split {segmentId, atText}`. `patch.durationSec` locks a duration; `null` unlocks it.
 
 Errors go to stderr as `{"error":{"code","message"}}` with exit code 1.
-Codes: `AI_UNAVAILABLE` (no key), `AI_FAILED`, `INVALID_VIDEO`, `INVALID_INPUT`, `NOT_FOUND`, `REVISION_CONFLICT`.
+Codes: `AI_UNAVAILABLE` (no key), `AI_FAILED`, `INVALID_VIDEO`, `INVALID_INPUT`, `NOT_FOUND`, `REVISION_CONFLICT`,
+`FFMPEG_MISSING` (install ffmpeg), `INVALID_MEDIA`, `LOCAL_FILES_DISABLED` (a remote server can't read your paths:
+upload the file instead), `VOICE_UNAVAILABLE`, `RENDER_FAILED`.
+
+**MCP equivalents:** `make_video {script|video}`, `render_video {blueprintId}`, `get_render {renderId, waitSec}`,
+`add_media {filePath|url|base64}`, `list_media`. Render tools wait up to `waitSec` and otherwise return a
+`renderId` to poll. Locally the result has `video.path`; remotely, `video.downloadUrl`.
 
 ## 4. Recommended workflow
 
@@ -68,11 +107,13 @@ Codes: `AI_UNAVAILABLE` (no key), `AI_FAILED`, `INVALID_VIDEO`, `INVALID_INPUT`,
    - `SEGMENT_TOO_LONG`: split it at a natural phrase.
    - `SCRIPT_MISMATCH`: the AI dropped or rewrote lines. Restore them.
    - `PACE_TOO_FAST`: trim the script or raise `--target`.
-3. **Generate B-roll**: `export <id> generation_jsonl`. Run each line through a text-to-video model and save the
-   result as its `outputFile` (`<segmentId>.mp4`).
-4. **Assemble**: `export <id> otio|fcpxml|fcp7xml|edl`. Clips point at `<segmentId>.mp4` (plus the source
-   footage for A-roll), so generated media relinks automatically. Use `--media-prefix` for a folder or CDN path.
-5. **Review**: render the cut and run `video <file> --task review_cut --blueprint <id>`. Apply the fixes, repeat.
+3. **B-roll**: attach the user's clips/images with `attach` (or `edit` with `patch.media`), let Veo fill empty
+   shots with `render --generate-broll`, or `export <id> generation_jsonl` and run each line through any
+   text-to-video model, saving the result as its `outputFile` (`<segmentId>.mp4`) in a `--broll-dir`.
+4. **Render**: `render <id> -o video.mp4`. Shots without B-roll become captioned title cards, so you always get
+   a watchable cut; read `warnings` in the result. For hand-finishing, `export <id> otio|fcpxml|fcp7xml|edl`
+   instead (clips point at `<segmentId>.mp4`, so generated media relinks; `--media-prefix` for a folder or CDN).
+5. **Review**: `video video.mp4 --task review_cut --blueprint <id>`. Apply the fixes, render again.
 
 ## 5. Git inbox (no shell, no server)
 
@@ -80,21 +121,26 @@ Commit a file to `inbox/` on any branch. The **Video Architect inbox** GitHub Ac
 commits results to `outbox/<file-name>/`. Pull to read them. Accepted inputs:
 
 - `inbox/<name>.txt` or `.md`: a script.
+- `inbox/<name>.mp4|.mov|…`: footage (keep it small; git isn't for big videos). Gemini plans a rough cut and it is rendered.
 - `inbox/<name>.json`: a job spec (see `examples/jobs/`):
   - `{"type":"script","script":"…","settings":{"platform":"tiktok"}}`
   - `{"type":"video","task":"plan_edit|review_cut|breakdown","videoUrl":"https://youtu.be/…","instructions":"…"}`
   - `{"type":"segments","title":"…","segments":[{"segment":"…"}]}`
   - `{"type":"import","blueprint":{…}}`
+  - Any job can add `"render": false` (plan only), or render options such as
+    `"render": {"voiceover":"gemini","voice":"Puck","generateBroll":true,"brollDir":"clips"}` (paths relative to `inbox/`).
 
 Outputs in `outbox/<name>/`: `blueprint.json`, `timeline.{otio,fcpxml,xml,edl}`, `captions.{srt,vtt}`,
-`shotlist.{csv,md}`, `generation.jsonl` (or `review.md` / `breakdown.md` for those tasks), and `job.json` with
-the status and any error. Jobs whose input hasn't changed are skipped. Run it locally with `npm run inbox`.
+`shotlist.{csv,md}`, `generation.jsonl` (or `review.md` / `breakdown.md` for those tasks), **`video.mp4`** with
+`render.json`, and `job.json` with the status and any error. Videos over `INBOX_MAX_VIDEO_MB` (default 90) are not
+committed; download them from the run's `inbox-videos` artifact. YouTube footage can be planned but not rendered:
+commit the file itself. Jobs whose input hasn't changed are skipped. Run it locally with `npm run inbox`.
 
 The repo needs a `GEMINI_API_KEY` Actions secret for AI and video jobs.
 
 ## 6. Rules for agents changing this repo
 
-- Run `npm test` and `npm run lint` before committing. Both must pass.
+- Run `npm test` and `npm run lint` before committing. Both must pass (rendering tests need ffmpeg).
 - Core logic (schemas, timing, exporters) lives in `src/core/` and is shared by the UI, API, MCP and CLI.
   Change it there, not in a copy.
 - Do not commit secrets, `.env.local`, `.data/` or large videos. Put source footage on YouTube or a URL instead.

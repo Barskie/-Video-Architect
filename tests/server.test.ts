@@ -33,7 +33,7 @@ const config: AppConfig = {
   rateLimitPerMinute: 1000,
   aiRateLimitPerMinute: 1000,
   trustProxy: false,
-  maxUploadMb: 50,
+  maxUploadMb: 50, allowLocalFiles: false,
 };
 
 describe("ArchitectService", () => {

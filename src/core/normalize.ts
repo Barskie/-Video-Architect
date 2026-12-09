@@ -161,6 +161,7 @@ export function buildBlueprint(
       sourceInSec: hasSource ? round3(seg.sourceInSec!) : null,
       sourceOutSec: hasSource ? round3(seg.sourceOutSec!) : null,
       broll: seg.broll ?? true,
+      media: seg.media ?? null,
       timestamp: framesToTimecode(startFrame, rate),
       endTimestamp: framesToTimecode(endFrame, rate),
       searchLinks: buildSearchLinks({ stockQuery, primarySubject, memeReference }),
@@ -256,6 +257,7 @@ export function segmentToDraft(seg: AssetSegment): DraftWithId {
     sourceInSec: seg.sourceInSec ?? undefined,
     sourceOutSec: seg.sourceOutSec ?? undefined,
     broll: seg.broll,
+    media: seg.media ?? undefined,
   };
 }
 
@@ -292,8 +294,10 @@ export function applySegmentOperation(bp: VideoBlueprint, operation: SegmentOper
   switch (operation.op) {
     case "update": {
       const i = indexOf(operation.segmentId);
-      const { durationSec, ...rest } = SegmentPatchSchema.parse(operation.patch);
+      const { durationSec, media, ...rest } = SegmentPatchSchema.parse(operation.patch);
       drafts[i] = { ...drafts[i], ...stripUndefined(rest) };
+      if (media === null) drafts[i].media = undefined;
+      else if (media !== undefined) drafts[i].media = media;
       if (durationSec === null) drafts[i].durationSec = undefined;
       else if (durationSec !== undefined) drafts[i].durationSec = durationSec;
       break;
@@ -336,6 +340,7 @@ export function applySegmentOperation(bp: VideoBlueprint, operation: SegmentOper
         segment: second,
         durationSec: undefined,
         generationPrompt: undefined,
+        media: undefined,
         sourceInSec: mid ?? inSec,
       });
       break;

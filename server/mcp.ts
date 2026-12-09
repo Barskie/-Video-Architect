@@ -13,6 +13,8 @@ import {
   type VideoBlueprint,
 } from "../src/core";
 import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
+import type { RenderJob } from "./jobs";
+import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
 import { ArchitectService, ServiceError } from "./service";
 import { VideoInputError, parseVideoInput } from "./video";
 
@@ -52,7 +54,36 @@ export function summarize(bp: VideoBlueprint) {
       shotType: s.shotType,
       stockQuery: s.stockQuery,
       generationPrompt: s.generationPrompt,
+      ...(s.media ? { media: s.media } : {}),
     })),
+  };
+}
+
+/** Render job as shown to agents: a download URL, plus the local path when the agent shares this machine. */
+export function renderView(job: RenderJob, baseUrl: string, local: boolean) {
+  const { result, ...rest } = job;
+  const done = job.status === "done" && result;
+  return {
+    ...rest,
+    ...(done
+      ? {
+          video: {
+            ...(local ? { path: result.path } : {}),
+            downloadUrl: `${baseUrl}/renders/${job.id}.mp4`,
+            durationSec: result.durationSec,
+            width: result.width,
+            height: result.height,
+            bytes: result.bytes,
+          },
+          blueprintId: result.blueprintId,
+          blueprintRevision: result.blueprintRevision,
+          voiceover: result.voiceover,
+          generatedClips: result.generatedClips,
+          shots: result.segments,
+          warnings: result.warnings,
+        }
+      : {}),
+    ...(job.status === "queued" || job.status === "running" ? { next: `Call get_render with renderId "${job.id}" (waitSec up to 290) until status is done.` } : {}),
   };
 }
 
@@ -99,6 +130,7 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
         "Start with analyze_script (or create_blueprint_from_segments if you already split the script), or analyze_video when you have footage — Gemini watches the frames and audio. " +
         "Fix qa issues with edit_segments, " +
         "then export_blueprint: generation_jsonl for text-to-video jobs, otio/fcpxml/fcp7xml/edl for the NLE timeline, srt/vtt for captions. " +
+        "To get an actual MP4 back: make_video (script or footage in, video out) or render_video for an existing blueprint; add your own footage/B-roll with add_media. " +
         "Read the video-architect://guide resource for the full workflow.",
     },
   );
@@ -157,6 +189,7 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
         videoUrl: z.string().max(2000).optional().describe("YouTube link or public https URL to a video file."),
         ...(options.allowLocalFiles ? { filePath: z.string().optional().describe("Path to a local video file.") } : {}),
         videoBase64: z.string().optional().describe("Base64 video bytes for short clips."),
+        mediaId: z.string().optional().describe("A video already in the media library (med_...), e.g. from add_media."),
         mimeType: z.string().optional().describe("MIME type for videoBase64/filePath, e.g. video/mp4."),
         title: z.string().max(200).optional(),
         instructions: z.string().max(4000).optional().describe("Editor notes, e.g. 'keep it under 60s, cut the sponsor read'."),
@@ -168,9 +201,12 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
     },
     (args) =>
       run(async () => {
-        const video = parseVideoInput(args as { videoUrl?: string; filePath?: string; videoBase64?: string; mimeType?: string }, {
-          allowLocalFiles: Boolean(options.allowLocalFiles),
-        });
+        const { mediaId } = args as { mediaId?: string };
+        const video = mediaId
+          ? { kind: "media" as const, id: mediaId }
+          : parseVideoInput(args as { videoUrl?: string; filePath?: string; videoBase64?: string; mimeType?: string }, {
+              allowLocalFiles: Boolean(options.allowLocalFiles),
+            });
         const result = await service.analyzeVideo({ ...args, video });
         return result.task === "plan_edit" ? { ...result, blueprint: summarize(result.blueprint) } : result;
       }),
@@ -325,6 +361,134 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
         service.delete(blueprintId);
         return { deleted: blueprintId };
       }),
+  );
+
+  // -------------------------------------------------- media + rendering
+
+  const local = Boolean(options.allowLocalFiles);
+  const defaultWait = local ? 50 : 0;
+  const WaitSec = z
+    .number()
+    .min(0)
+    .max(290)
+    .optional()
+    .describe(`Seconds to wait for the video before returning (default ${defaultWait}). Rendering keeps going in the background either way.`);
+  const renderShape = RenderRequestSchema.shape;
+  const renderInput = {
+    voiceover: renderShape.voiceover.optional(),
+    voice: renderShape.voice,
+    voiceStyle: renderShape.voiceStyle,
+    fitToVoiceover: renderShape.fitToVoiceover.optional(),
+    captions: renderShape.captions.optional(),
+    titles: renderShape.titles.optional(),
+    quality: renderShape.quality.optional(),
+    generateBroll: renderShape.generateBroll.optional(),
+    maxGeneratedClips: renderShape.maxGeneratedClips.optional(),
+    sourceMedia: renderShape.sourceMedia,
+    music: renderShape.music,
+    musicVolume: renderShape.musicVolume,
+    ...(local ? { brollDir: renderShape.brollDir, outputPath: renderShape.outputPath } : {}),
+  };
+
+  server.registerTool(
+    "add_media",
+    {
+      title: "Add media (footage, B-roll, image, music)",
+      description:
+        "Adds a file to the media library and returns its med_ id. Use the id as a shot's B-roll (edit_segments patch {media}), " +
+        "as A-roll footage (render_video sourceMedia / make_video video / analyze_video mediaId) or as music. " +
+        (local ? "filePath reads a file on this computer (registered in place, not copied). " : "") +
+        "url downloads a public https file; base64 is for small files.",
+      inputSchema: {
+        ...(local ? { filePath: z.string().optional().describe("Local file path (video, image or audio).") } : {}),
+        url: z.string().max(2000).optional().describe("Public https URL of a video/image/audio file."),
+        base64: z.string().optional().describe("File bytes as base64 (small files)."),
+        name: z.string().max(200).optional().describe("File name incl. extension, e.g. broll-city.mp4 (required with base64)."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (args) =>
+      run(() =>
+        service.withMedia(async () => {
+          const a = args as { filePath?: string; url?: string; base64?: string; name?: string };
+          const given = [a.filePath, a.url, a.base64].filter(Boolean).length;
+          if (given !== 1) throw new ServiceError(`Provide exactly one of ${local ? "filePath, " : ""}url or base64.`, 400, "INVALID_INPUT");
+          if (a.filePath) return service.media.addLocalFile(a.filePath, { name: a.name });
+          if (a.url) return service.media.addUrl(a.url);
+          if (!a.name) throw new ServiceError("name (with extension) is required with base64.", 400, "INVALID_INPUT");
+          return service.media.addBuffer(a.name, Buffer.from(a.base64!, "base64"));
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_media",
+    {
+      title: "List media",
+      description: "Lists the media library (uploads, local files, downloads and Veo-generated clips).",
+      inputSchema: { kind: z.enum(["video", "image", "audio", "other"]).optional() },
+      annotations: readOnly,
+    },
+    ({ kind }) => run(() => ({ media: service.media.list(kind) })),
+  );
+
+  server.registerTool(
+    "render_video",
+    {
+      title: "Render blueprint to MP4",
+      description:
+        "Renders a blueprint into a finished MP4 with ffmpeg: each shot uses its attached media, else the A-roll footage, else a captioned card; " +
+        "narration is voiced (Gemini TTS, or the computer's voice) and shots are re-timed to the voice; captions and on-screen text are burned in. " +
+        "generateBroll=true fills empty B-roll shots with Veo clips (paid). Returns a render job — " +
+        (local ? "the finished file path and " : "") +
+        "a downloadUrl once status is done.",
+      inputSchema: { blueprintId: BlueprintId, ...renderInput, waitSec: WaitSec },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    ({ blueprintId, waitSec, ...req }) =>
+      run(async () => {
+        const job = service.startRender(blueprintId, req, { allowLocalFiles: local });
+        return renderView(await service.waitRender(job.id, (waitSec ?? defaultWait) * 1000), baseUrl, local);
+      }),
+  );
+
+  server.registerTool(
+    "make_video",
+    {
+      title: "Make a video (script or footage → MP4)",
+      description:
+        "One call from input to finished video. script: plans shots, voices the narration, renders captions/cards/B-roll. " +
+        "video: Gemini watches raw footage, cuts dead air and bad takes, then renders the rough cut from the real footage. " +
+        "video accepts a med_ id, a public https URL" +
+        (local ? " or a local file path" : "") +
+        " (not YouTube — the renderer needs the file). Same render options as render_video.",
+      inputSchema: {
+        script: MakeVideoSchema.shape.script,
+        video: MakeVideoSchema.shape.video,
+        instructions: MakeVideoSchema.shape.instructions,
+        title: MakeVideoSchema.shape.title,
+        settings: SettingsInput,
+        ...renderInput,
+        waitSec: WaitSec,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    ({ waitSec, ...req }) =>
+      run(async () => {
+        const job = service.startMake(req, { allowLocalFiles: local });
+        return renderView(await service.waitRender(job.id, (waitSec ?? defaultWait) * 1000), baseUrl, local);
+      }),
+  );
+
+  server.registerTool(
+    "get_render",
+    {
+      title: "Get render status",
+      description: "Status of a render_video / make_video job. Pass waitSec to block until it finishes (up to 290s per call).",
+      inputSchema: { renderId: z.string().describe("rnd_... id from render_video or make_video"), waitSec: WaitSec },
+      annotations: readOnly,
+    },
+    ({ renderId, waitSec }) => run(async () => renderView(await service.waitRender(renderId, (waitSec ?? defaultWait) * 1000), baseUrl, local)),
   );
 
   // ------------------------------------------------------------ resources

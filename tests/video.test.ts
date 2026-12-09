@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildBlueprint, exportBlueprint, type VideoBlueprint } from "../src/core";
 import { createApp } from "../server/app";
 import type { Planner } from "../server/gemini";
+import { findFfmpeg } from "../server/ffmpeg";
 import { processInbox } from "../server/inbox";
 import { createMcpServer } from "../server/mcp";
 import { ArchitectService } from "../server/service";
@@ -179,6 +180,7 @@ describe("REST video upload", () => {
       aiRateLimitPerMinute: 100,
       trustProxy: false,
       maxUploadMb: 5,
+      allowLocalFiles: false,
     });
     const server = app.listen(0);
     await new Promise((r) => server.once("listening", r));
@@ -223,6 +225,11 @@ describe("git inbox", () => {
     expect(byJob).toEqual({ "agent-plan.json": "done", "broken.json": "error", "my-short.txt": "done", "review.json": "done" });
     expect(fs.existsSync(path.join(outbox, "my-short", "timeline.otio"))).toBe(true);
     expect(fs.existsSync(path.join(outbox, "my-short", "generation.jsonl"))).toBe(true);
+    if (findFfmpeg()) {
+      // Every planned job also comes back as a finished video.
+      expect(fs.existsSync(path.join(outbox, "my-short", "video.mp4"))).toBe(true);
+      expect(JSON.parse(fs.readFileSync(path.join(outbox, "my-short", "render.json"), "utf8")).path).toBe("video.mp4");
+    }
     expect(fs.readFileSync(path.join(outbox, "review", "review.md"), "utf8")).toContain("Talking head for 6s");
 
     const second = await processInbox(svc, inbox, outbox);
