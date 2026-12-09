@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -82,6 +83,39 @@ class RateLimiter {
   }
 }
 
+/**
+ * A server without API_TOKEN is open to anyone who can reach it, which is fine on your own computer
+ * as long as websites in your browser can't reach it too. These two checks stop that:
+ * - the Host header must be localhost, an IP address or APP_URL's host (blocks DNS rebinding), and
+ * - browser requests from another origin are refused unless CORS_ORIGINS names that origin.
+ * Returns an error message, or null when the request may proceed.
+ */
+export function openServerRefusal(
+  req: { get(name: string): string | undefined },
+  config: Pick<AppConfig, "apiTokens" | "corsOrigins" | "publicUrl">,
+): string | null {
+  if (config.apiTokens.length) return null;
+  const host = (req.get("host") ?? "").toLowerCase();
+  const hostname = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  const appHost = config.publicUrl ? new URL(config.publicUrl).host.toLowerCase() : undefined;
+  if (hostname !== "localhost" && net.isIP(hostname) === 0 && host !== appHost) {
+    return `This server has no API_TOKEN, so it only answers at localhost or an IP address. Set API_TOKEN (recommended) or APP_URL to use it at ${hostname || "this host"}.`;
+  }
+  const origin = req.get("origin");
+  if (origin) {
+    let originHost: string | undefined;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      originHost = undefined; // "null" and other opaque origins
+    }
+    if (originHost !== host && !config.corsOrigins.filter((o) => o !== "*").includes(origin)) {
+      return "Cross-site requests are refused while the server has no API_TOKEN. Set API_TOKEN, or list this origin in CORS_ORIGINS.";
+    }
+  }
+  return null;
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ha = crypto.createHash("sha256").update(a).digest();
   const hb = crypto.createHash("sha256").update(b).digest();
@@ -123,7 +157,8 @@ export function createApp(service: ArchitectService, config: AppConfig) {
   app.use((req, res, next) => {
     if (!corsPaths.test(req.path)) return next();
     const origin = req.get("origin");
-    if (config.corsOrigins.includes("*")) res.setHeader("Access-Control-Allow-Origin", "*");
+    // "*" only applies once a token protects the server; an open server answers just the origins listed.
+    if (config.corsOrigins.includes("*") && config.apiTokens.length) res.setHeader("Access-Control-Allow-Origin", "*");
     else if (origin && config.corsOrigins.includes(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
@@ -144,6 +179,8 @@ export function createApp(service: ArchitectService, config: AppConfig) {
   // Auth + rate limiting for API and MCP (discovery docs stay public).
   const guard = (req: Request, res: Response, next: NextFunction) => {
     if (req.path === "/v1/openapi.json") return next();
+    const refusal = openServerRefusal(req, config);
+    if (refusal) return sendError(res, 403, "FORBIDDEN", refusal);
     if (config.apiTokens.length) {
       const header = req.get("authorization") ?? "";
       // Accept "Bearer <t>", a bare token in Authorization (some MCP hosts send it raw), or X-API-Key.
@@ -210,6 +247,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
         return sendError(res, 404, "NOT_FOUND", job ? `Render is ${job.status}.` : "No such video.");
       }
       res.setHeader("Cache-Control", "private, max-age=3600");
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
       if (req.query.download) res.setHeader("Content-Disposition", `attachment; filename="${id}.mp4"`);
       res.type("video/mp4");
       res.sendFile(path.resolve(job.result.path));
@@ -419,7 +457,11 @@ export function createApp(service: ArchitectService, config: AppConfig) {
       const rec = service.media.get(req.params.id);
       const file = service.media.filePath(req.params.id);
       if (!rec || !file || !fs.existsSync(file)) return sendError(res, 404, "NOT_FOUND", `Media ${req.params.id} not found`);
-      res.type(rec.mimeType);
+      // Only play known media types inline; anything else (SVG, HTML…) downloads and can't run scripts here.
+      const inline = /^(video|audio)\/[\w.+-]+$|^image\/(png|jpeg|webp|gif)$/.test(rec.mimeType);
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      if (!inline) res.setHeader("Content-Disposition", "attachment");
+      res.type(inline ? rec.mimeType : "application/octet-stream");
       res.sendFile(path.resolve(file));
     }),
   );

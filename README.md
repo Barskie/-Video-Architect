@@ -299,6 +299,8 @@ curl -X POST 'localhost:3000/api/v1/media?name=raw.mov' -H 'content-type: video/
 - Provider keys (fal, Higgsfield, OpenRouter) stay on the server. Generations spend credits, so cap them with `maxGeneratedClips`.
 - Rate limits apply to all calls, and more tightly to AI, video and render calls.
 - URLs must be https; private/internal addresses are refused on every redirect; downloads and uploads are size-capped (`MAX_VIDEO_MB`, `MAX_UPLOAD_MB`).
+- Without `API_TOKEN` the server is for your own computer: it only answers at `localhost` or an IP address (or `APP_URL`'s host) and refuses requests from other websites, so a page in your browser can't drive it. Set `API_TOKEN` to put it on a domain.
+- Uploaded files that aren't plain video, audio or images (SVG, HTML…) are served as downloads, never run in the browser.
 - Local file paths only work in the CLI and the stdio MCP server. A web server never reads paths unless you set `ALLOW_LOCAL_FILES=true`, and only do that on your own computer.
 
 ## Development

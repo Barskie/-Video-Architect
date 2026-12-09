@@ -106,7 +106,7 @@ export function describeSource(input: VideoInput): { name: string; url?: string 
 
 // ---------------------------------------------------------------- SSRF
 
-function isPrivateAddress(ip: string): boolean {
+export function isPrivateAddress(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split(".").map(Number);
     return (
@@ -121,7 +121,19 @@ function isPrivateAddress(ip: string): boolean {
     );
   }
   const v6 = ip.toLowerCase();
-  if (v6.startsWith("::ffff:")) return isPrivateAddress(v6.slice(7));
+  if (v6.startsWith("::ffff:")) {
+    const rest = v6.slice(7);
+    // IPv4-mapped in hex form, e.g. ::ffff:7f00:1 (how URL normalizes [::ffff:127.0.0.1]).
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      return isPrivateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    return isPrivateAddress(rest);
+  }
+  // NAT64 (64:ff9b::/96) can reach IPv4 addresses, and multicast; treat them as private too.
+  if (v6.startsWith("64:ff9b:") || v6.startsWith("ff")) return true;
   return v6 === "::" || v6 === "::1" || v6.startsWith("fc") || v6.startsWith("fd") || v6.startsWith("fe80");
 }
 
