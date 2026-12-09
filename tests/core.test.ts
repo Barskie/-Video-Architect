@@ -155,3 +155,14 @@ describe("exporters", () => {
     expect(JSON.parse(lines[0]).outputFile).toBe("seg_001.mov");
   });
 });
+
+describe("settings", () => {
+  it("defaults vertical platforms to 9:16 unless an aspect ratio is given", () => {
+    expect(resolveSettings({ platform: "tiktok" }).aspectRatio).toBe("9:16");
+    expect(resolveSettings({ platform: "instagram_reels" }).aspectRatio).toBe("9:16");
+    expect(resolveSettings({ platform: "youtube_shorts" }).aspectRatio).toBe("9:16");
+    expect(resolveSettings({ platform: "tiktok", aspectRatio: "1:1" }).aspectRatio).toBe("1:1");
+    expect(resolveSettings({ platform: "youtube" }).aspectRatio).toBe("16:9");
+    expect(resolveSettings({}).aspectRatio).toBe("16:9");
+  });
+});

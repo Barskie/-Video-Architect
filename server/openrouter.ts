@@ -5,6 +5,7 @@
  */
 import { BlueprintDraftSchema, buildArchitectPrompt, type BlueprintDraft, type ProductionSettings } from "../src/core";
 import { createGeminiPlanner, geminiConfigFromEnv, LlmError, SCRIPT_SCHEMA, type Planner } from "./gemini";
+import { envKey } from "./env";
 
 type Env = Record<string, string | undefined>;
 
@@ -19,7 +20,7 @@ export interface OpenRouterConfig {
 export function openRouterConfigFromEnv(env: Env = process.env): OpenRouterConfig {
   const key = env.OPENROUTER_API_KEY;
   return {
-    apiKey: key && !/^MY_|^your[-_]/i.test(key) ? key : undefined,
+    apiKey: envKey(key),
     model: env.OPENROUTER_MODEL || "openrouter/auto",
     origin: (env.OPENROUTER_API_ORIGIN || "https://openrouter.ai").replace(/\/$/, ""),
     timeoutMs: Number(env.OPENROUTER_TIMEOUT_MS) || 120_000,

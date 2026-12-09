@@ -2,6 +2,7 @@ import { GoogleGenAI, Type, type ContentListUnion } from "@google/genai";
 import type { z } from "zod";
 import { BlueprintDraftSchema, buildArchitectPrompt, type BlueprintDraft, type ProductionSettings, type VideoTask } from "../src/core";
 import { VIDEO_RESULT_SCHEMAS, buildWatchRequest, prepareVideoPart, type VideoInput, type WatchOptions } from "./video";
+import { envKey } from "./env";
 
 const DEFAULT_MODEL = "gemini-3.1-pro-preview";
 const DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
@@ -77,7 +78,7 @@ export interface GeminiConfig {
 export function geminiConfigFromEnv(): GeminiConfig {
   const key = process.env.GEMINI_API_KEY;
   return {
-    apiKey: key && key !== "MY_GEMINI_API_KEY" ? key : undefined,
+    apiKey: envKey(key),
     model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
     videoModel: process.env.GEMINI_VIDEO_MODEL || process.env.GEMINI_MODEL || DEFAULT_MODEL,
     ttsModel: process.env.GEMINI_TTS_MODEL || DEFAULT_TTS_MODEL,

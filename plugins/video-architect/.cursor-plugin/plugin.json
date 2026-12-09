@@ -1,0 +1,11 @@
+{
+  "name": "video-architect",
+  "displayName": "Video Architect",
+  "version": "2.3.0",
+  "description": "Turn a script or raw footage into a finished short video: shot plan with a 3-5 s hook, voiceover, captions, B-roll (your clips or generated ones) and an MP4, plus Premiere/Resolve/Final Cut timelines. Runs on the Bot's own computer.",
+  "author": { "name": "Barskie" },
+  "homepage": "https://github.com/Barskie/-Video-Architect",
+  "repository": "https://github.com/Barskie/-Video-Architect",
+  "keywords": ["video", "video-editing", "shorts", "tiktok", "reels", "captions", "b-roll", "ffmpeg", "gemini", "mcp"],
+  "logo": "assets/logo.svg"
+}

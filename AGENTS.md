@@ -45,6 +45,7 @@ Never commit `.env.local`.
 | Claude Code in this repo | MCP is pre-wired: `.mcp.json` starts the stdio server, tools appear as `video-architect` |
 | Claude Desktop / Cursor / any local MCP client | stdio MCP: `{"command":"npx","args":["-y","github:Barskie/-Video-Architect","mcp"]}` — reads local files |
 | A hosted bot with no shell (Grok API, Claude API, ChatGPT) | **Remote MCP** at `https://<host>/mcp`, or REST (`/api/v1/openapi.json`) |
+| Grok Bot (its own cloud computer) | **stdio MCP by command** `npx -y github:Barskie/-Video-Architect mcp` + the skill in `plugins/video-architect/` |
 | Grok chat, Claude chat (claude.ai → also in Claude Code) | **Custom connector** with URL `https://<host>/mcp/k/<API_TOKEN>` (README → *Grok chat, Claude chat*) |
 | A bot that can only push to git | **Git inbox**: commit a job to `inbox/`, read results from `outbox/` (GitHub Action) |
 

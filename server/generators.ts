@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Planner } from "./gemini";
+import { envKey } from "./env";
 
 export const GENERATOR_IDS = ["veo", "fal", "higgsfield", "openrouter"] as const;
 export type GeneratorId = (typeof GENERATOR_IDS)[number];
@@ -70,9 +71,7 @@ const DEFAULT_TIMEOUT = 15 * 60_000;
 
 // ------------------------------------------------------------- helpers
 
-function realKey(v: string | undefined): string | undefined {
-  return v && !/^MY_|^your[-_]/i.test(v) ? v : undefined;
-}
+const realKey = envKey;
 
 const snap468 = (d: number) => (d <= 4 ? 4 : d <= 6 ? 6 : 8);
 const clampInt = (d: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.ceil(d)));

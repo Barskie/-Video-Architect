@@ -31,8 +31,14 @@ export interface BuildOptions {
   sourceMedia?: SourceMedia;
 }
 
+/** Platforms that are vertical-first: their aspect ratio defaults to 9:16 unless one is given. */
+const VERTICAL_PLATFORMS = new Set(["tiktok", "youtube_shorts", "instagram_reels"]);
+
 export function resolveSettings(input?: ProductionSettingsInput | ProductionSettings): ProductionSettings {
-  const settings = ProductionSettingsSchema.parse(input ?? {});
+  const raw = input ?? {};
+  const settings = ProductionSettingsSchema.parse(
+    raw.aspectRatio === undefined && raw.platform && VERTICAL_PLATFORMS.has(raw.platform) ? { ...raw, aspectRatio: "9:16" } : raw,
+  );
   if (settings.segmentMinSec > settings.segmentMaxSec) {
     throw new Error("segmentMinSec cannot be greater than segmentMaxSec");
   }

@@ -115,6 +115,20 @@ Add the same stdio server under `mcp.servers` in `~/.openclaw/openclaw.json`, or
 `.claude/skills/video-architect/` into your OpenClaw skills folder so it drives the CLI. The
 [OpenClaw docs](https://docs.openclaw.ai) say where your version keeps MCP servers and skills.
 
+### Grok Bot
+Grok Bot's Bots have their own cloud computer, so Video Architect runs **inside the Bot**: no server, your chat
+attachments are local files, and the finished MP4 comes back in the conversation. Send your Bot:
+
+> Set up Video Architect: run `npx -y github:Barskie/-Video-Architect doctor` in your terminal, add an MCP server by
+> command named `video-architect` (command `npx`, arguments `-y github:Barskie/-Video-Architect mcp`), ask me for
+> `GEMINI_API_KEY` with the secure secret card, and save
+> https://github.com/Barskie/-Video-Architect/blob/main/plugins/video-architect/skills/video-architect/SKILL.md
+> as a skill called "Video Architect".
+
+Then *"turn this script into a TikTok"* or *(attach footage)* *"cut this to a 40 s reel"*. The Bot can make B-roll
+with its own image/video creation, Higgsfield or OpenArt and attach it. Details and the plugin package:
+[`plugins/video-architect/`](plugins/video-architect/README.md).
+
 ### Grok
 - **Grok in a terminal or coding agent:** point it at `AGENTS.md`. It uses the CLI (`npx -y github:Barskie/-Video-Architect …`), or the stdio MCP config above if the client supports MCP.
 - **Grok via the xAI API:** remote MCP. Deploy the server publicly with `API_TOKEN` set, then:
