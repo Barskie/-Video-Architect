@@ -1,0 +1,11 @@
+node_modules
+dist
+build
+coverage
+.data
+renders
+outbox
+.env*
+!.env.example
+.git
+*.log

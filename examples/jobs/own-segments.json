@@ -1,0 +1,11 @@
+{
+  "type": "segments",
+  "title": "Agent-planned short",
+  "overallTone": "punchy",
+  "segments": [
+    { "segment": "Stop scrolling.", "onScreenText": "STOP", "sfx": "impact" },
+    { "segment": "This changes how you edit forever.", "visualConcept": "timeline assembling itself", "stockQuery": ["video timeline editing"] },
+    { "segment": "Here's the workflow." }
+  ],
+  "settings": { "platform": "instagram_reels" }
+}

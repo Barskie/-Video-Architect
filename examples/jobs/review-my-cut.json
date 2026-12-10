@@ -1,0 +1,6 @@
+{
+  "type": "video",
+  "task": "review_cut",
+  "videoUrl": "https://www.youtube.com/watch?v=REPLACE_ME",
+  "instructions": "Be harsh about the first 5 seconds."
+}

@@ -1,0 +1,8 @@
+{
+  "type": "video",
+  "task": "plan_edit",
+  "videoUrl": "https://www.youtube.com/watch?v=REPLACE_ME",
+  "title": "Interview rough cut",
+  "instructions": "Keep it under 60 seconds. Open on the strongest claim. Cut the intro and sponsor read.",
+  "settings": { "platform": "youtube_shorts", "aspectRatio": "9:16", "fps": 29.97 }
+}

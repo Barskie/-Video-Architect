@@ -1,0 +1,64 @@
+name: Video Architect inbox
+# A bot (Claude, Grok, a teammate) pushes a job to inbox/; this workflow writes
+# results (blueprint, timelines, captions and a rendered video.mp4) to
+# outbox/<job>/ and commits them back to the same branch.
+on:
+  push:
+    paths:
+      - "inbox/**"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Re-run every job, even unchanged ones"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: inbox-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  process:
+    # Skip the commit this workflow makes itself.
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install ffmpeg (renders video.mp4)
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Process inbox
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DATA_DIR: memory
+        run: npx tsx server/cli.ts inbox ${{ inputs.force && '--force' || '' }} | tee inbox-results.json
+        continue-on-error: true
+      - name: Upload videos
+        uses: actions/upload-artifact@v4
+        with:
+          name: inbox-videos
+          path: |
+            outbox/**/video.mp4
+            outbox/.*.video.mp4
+          if-no-files-found: ignore
+          include-hidden-files: true
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add outbox
+          if git diff --cached --quiet; then echo "No new results"; exit 0; fi
+          git commit -m "Process inbox jobs [skip ci]"
+          git push
+      - name: Summary
+        if: always()
+        run: |
+          echo '### Inbox results' >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat inbox-results.json >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
