@@ -47,11 +47,15 @@ Or one MCP call: `make_video {script | video}` → `video.path` / `video.downloa
 |---|---|---|
 | **Node.js 20+** | everything | — |
 | **ffmpeg** | rendering MP4s | planning and timeline exports still work. `npm install` tries to fetch one automatically; otherwise `brew install ffmpeg` · `sudo apt install ffmpeg` · `winget install ffmpeg` |
-| **`GEMINI_API_KEY`** | AI shot planning, **watching video**, Gemini voiceover, Veo B-roll | offline planning, your own segments, rendering with captions, and the computer's built-in voice (macOS `say`, Windows SAPI, Linux `espeak-ng`) |
-| `OPENROUTER_API_KEY`, `FAL_KEY`, `HF_API_KEY_ID` + `HF_API_KEY_SECRET` *(optional)* | more planners and image/video models, see [More models](#more-image-and-video-models) | — |
+| **An AI to plan the shots** | a good shot plan | offline planning. **No key needed when Claude, Codex or Grok Bot is the one using it**: the agent plans the shots itself (`create_blueprint_from_segments`) |
+| `GEMINI_API_KEY` *(optional)* | **watching video** (cutting footage, reviewing edits), AI voiceover, Veo B-roll | captions, title cards, and the computer's own voice (macOS `say`, Windows SAPI, Linux `espeak-ng`) |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` *(optional)* | the server plans scripts itself (Claude, GPT, or any OpenRouter model) | the agent or Gemini plans instead |
+| `FAL_KEY`, `HF_API_KEY_ID` + `HF_API_KEY_SECRET` *(optional)* | more image/video models for B-roll, see [More models](#more-image-and-video-models) | — |
 
-Put the key in `.env.local` (in a clone) or `~/.video-architect/.env` (npx installs). Check an install with
-`npx -y github:Barskie/-Video-Architect doctor`.
+**Save keys** with `npx -y github:Barskie/-Video-Architect setup`. It asks for each one with hidden typing and saves
+them to `~/.video-architect/.env` (only you can read it). Every way of running Video Architect on that computer reads
+that file: the Claude Code and Codex plugins, the CLI and the server. Never paste keys into a chat.
+Check an install with `npx -y github:Barskie/-Video-Architect doctor`.
 
 ## Why Gemini
 
@@ -103,11 +107,25 @@ always send headers; keep that URL private. The web UI's **Agent access** panel 
   and the bot picks them up with `get_upload`. Finished videos come back as a `downloadUrl`.
 
 ### Claude Code
-Open this repo in Claude Code. `CLAUDE.md`, `AGENTS.md`, the `video-architect` skill and `.mcp.json` are picked up
-automatically (approve the MCP server once). Or add it to any project:
-```bash
-claude mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp
+Install the plugin (the MCP tools plus the skill that tells Claude how to use them), in any project:
+```text
+/plugin install video-architect --marketplace Barskie/-Video-Architect
 ```
+Or from your shell: `claude plugin marketplace add Barskie/-Video-Architect && claude plugin install video-architect@video-architect`.
+Inside a clone of this repo it's already wired up (`CLAUDE.md`, the skill and `.mcp.json`; approve the server once).
+Only the tools, no skill: `claude mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp`.
+
+Keys (optional): type `! npx -y github:Barskie/-Video-Architect setup` in Claude Code, or run it in a terminal.
+Then ask *"Make a 30-second TikTok from script.txt"* or *"Cut ~/Movies/interview.mov to a 45 s reel"*.
+
+### Codex
+Add the plugin marketplace, then install **Video Architect** from `/plugins` in Codex:
+```bash
+codex plugin marketplace add Barskie/-Video-Architect
+```
+Or only the tools: `codex mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp`. In a clone of this
+repo, Codex also reads `AGENTS.md`. Save keys with `npx -y github:Barskie/-Video-Architect setup` in a terminal; Codex
+doesn't pass your shell's API keys to MCP servers, so the keys file is the way to give it any.
 
 ### Claude Desktop, Cursor and other MCP apps on your computer
 The local (stdio) server reads files on your computer and renders there, so nothing needs uploading:
@@ -145,7 +163,7 @@ client.responses.create(
 A remote server can't see files on your computer. Upload them first (`POST /api/v1/media`, or `add_media` with a
 URL); finished videos come back as a `downloadUrl`.
 
-### Any agent with a shell (Codex, Claw-style agents, CI)
+### Any agent with a shell (Claw-style agents, CI)
 Point it at `AGENTS.md`. Every CLI command prints JSON:
 ```bash
 npx -y github:Barskie/-Video-Architect help
@@ -228,9 +246,11 @@ npm run va -- make script.txt -o video.mp4 --generate-broll --broll-provider hig
 MCP: `render_video {blueprintId, generateBroll: true, brollProvider: "openrouter"}`. `get_capabilities` and
 `npm run va -- doctor` list what's configured. `BROLL_PROVIDER` sets the default.
 
-OpenRouter also **plans scripts**: with `OPENROUTER_API_KEY` and no Gemini key, `analyze_script` uses
-`OPENROUTER_MODEL` (default `openrouter/auto`). `PLANNER=openrouter` prefers it even when Gemini is set. Watching
-video still needs Gemini.
+**Who plans the script.** The agent you're talking to can plan the shots itself with `create_blueprint_from_segments`
+(no key). For server-side planning (`analyze_script`, `make_video`, the web app), the first key found is used, in
+this order: Gemini, Claude (`ANTHROPIC_API_KEY`, model `claude-opus-5-5`), OpenAI (`OPENAI_API_KEY`, `gpt-6.2-sol`),
+OpenRouter (`OPENROUTER_API_KEY`, any model). `PLANNER=anthropic|openai|openrouter|gemini` picks one, and
+`ANTHROPIC_MODEL` / `OPENAI_MODEL` / `OPENROUTER_MODEL` change the model. Watching video still needs Gemini.
 
 **2. Your agent generates them with its own connectors** (Higgsfield MCP, OpenArt MCP, fal MCP, or any other):
 1. `broll_jobs {blueprintId}` lists every shot without a picture, with a ready-to-use prompt, duration and aspect ratio.

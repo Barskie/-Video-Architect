@@ -21,6 +21,7 @@ import {
 } from "../src/core";
 import { createService, dataHome } from "./context";
 import { findFfmpeg } from "./ffmpeg";
+import { KEY_INFO, KEY_NAMES, keysFile, readHidden, savedKeyNames, writeKeys } from "./keys";
 import { MEDIA_EXTENSIONS, kindFromName } from "./media";
 import type { RenderRequest } from "./pipeline";
 import { findFont } from "./render";
@@ -33,6 +34,10 @@ const HELP = `Video Architect CLI
 
 Usage: npm run va -- <command> [args] [flags]
    or: npx -y github:Barskie/-Video-Architect <command> [args] [flags]
+
+First time: save your API keys (hidden input, stored in ~/.video-architect/.env)
+  setup                           Asks for each key; Enter keeps the current one, "-" removes it
+  setup GEMINI_API_KEY            Just that key  (echo "$KEY" | … setup GEMINI_API_KEY --stdin)
 
 One step: get a video back
   make <script.txt|footage.mp4|https-url|->  Plan + voice + render an MP4
@@ -149,6 +154,7 @@ async function main() {
       copy: { type: "boolean" },
       name: { type: "string" },
       port: { type: "string" },
+      stdin: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -176,6 +182,8 @@ async function main() {
       }).filter(([, v]) => v !== undefined),
     ),
   );
+
+  if (command === "setup") return setupKeys(args[0], Boolean(f.stdin));
 
   // Long-running servers.
   if (command === "mcp") {
@@ -272,13 +280,16 @@ async function main() {
         dataDir: dataHome(root),
         ffmpeg: ff ? { path: ff.path, version: ff.version, h264: ff.h264, captions: ff.drawtext ? "drawtext" : ff.ass ? "libass" : null } : null,
         font: findFont(),
+        keysFile: keysFile(),
+        savedKeys: [...savedKeyNames()],
         planner: caps.aiPlanner,
         gemini: caps.videoUnderstanding ? { video: caps.videoUnderstanding.model, tts: service.planner.ttsModel, veo: service.planner.veoModel } : null,
         voiceover: caps.rendering?.voiceover ?? null,
         brollGenerators: caps.generators,
         hints: [
           ff ? null : "Install ffmpeg (macOS: brew install ffmpeg · Ubuntu: sudo apt install ffmpeg · Windows: winget install ffmpeg) or set FFMPEG_PATH.",
-          caps.videoUnderstanding ? null : `Set GEMINI_API_KEY in .env.local (repo) or ${path.join(dataHome(root), ".env")} to turn on AI planning, video watching, voiceover and Veo B-roll.`,
+          caps.videoUnderstanding ? null : "Run `npx -y github:Barskie/-Video-Architect setup` to save GEMINI_API_KEY: it turns on video watching, AI voiceover, AI planning and Veo B-roll.",
+          caps.aiPlanner ? null : "No AI planner key: an AI agent can still plan the shots itself (create_blueprint_from_segments / from-segments). `setup` saves ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY for server-side planning.",
           caps.generators.length ? null : "Optional: FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET or OPENROUTER_API_KEY add more image/video models for generated B-roll.",
           caps.rendering?.voiceover ? null : "No voice available: set GEMINI_API_KEY, or install espeak-ng (Linux) for an offline voice.",
         ].filter(Boolean),
@@ -390,3 +401,37 @@ main().catch((err) => {
   );
   process.exit(1);
 });
+
+/** `setup`: saves API keys to the keys file with hidden input. Never prints a value. */
+async function setupKeys(only: string | undefined, fromStdin: boolean): Promise<void> {
+  const names = only ? [only.toUpperCase()] : [...KEY_NAMES];
+  for (const n of names) {
+    if (!/^[A-Z][A-Z0-9_]*$/.test(n)) throw new Error(`Not a key name: ${n}. Keys: ${KEY_NAMES.join(", ")}`);
+  }
+  const file = keysFile();
+  if (fromStdin) {
+    if (names.length !== 1) throw new Error("--stdin needs one key name: setup GEMINI_API_KEY --stdin");
+    const value = fs.readFileSync(0, "utf8").trim();
+    if (!value) throw new Error("No value on stdin.");
+    writeKeys({ [names[0]]: value }, file);
+    process.stdout.write(JSON.stringify({ saved: names, file }, null, 2) + "\n");
+    return;
+  }
+  if (!process.stdin.isTTY) {
+    throw new Error("setup asks for keys in a terminal. Run it yourself, or pipe one key in: echo \"$KEY\" | … setup GEMINI_API_KEY --stdin");
+  }
+  const have = savedKeyNames(file);
+  process.stderr.write(`Saving to ${file} (only you can read it). Typing is hidden.\nEnter keeps the current value, "-" removes it.\n\n`);
+  const updates: Record<string, string | null> = {};
+  for (const n of names) {
+    const info = KEY_INFO[n as keyof typeof KEY_INFO];
+    if (info) process.stderr.write(`${n}: ${info}\n`);
+    const v = await readHidden(`  ${n} ${have.has(n) ? "(saved)" : "(not set)"}: `);
+    if (v === "-") updates[n] = null;
+    else if (v) updates[n] = v;
+  }
+  if (Object.keys(updates).length) writeKeys(updates, file);
+  process.stdout.write(
+    JSON.stringify({ saved: Object.keys(updates).filter((k) => updates[k]), removed: Object.keys(updates).filter((k) => !updates[k]), file }, null, 2) + "\n",
+  );
+}

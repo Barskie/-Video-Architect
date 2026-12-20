@@ -31,10 +31,14 @@ No clone? Every command also runs as `npx -y github:Barskie/-Video-Architect <co
 **ffmpeg** renders videos. `npm install` fetches a static build when it can; otherwise install it
 (`brew install ffmpeg`, `sudo apt install ffmpeg`, `winget install ffmpeg`) or set `FFMPEG_PATH`.
 
-**GEMINI_API_KEY matters.** Gemini is the model that *watches* video (frames + audio), so every video
-task needs it. Without a key you still get heuristic script planning and can submit your own segments,
-and render with the computer's built-in voice, but there is no AI planning, no video understanding, no Gemini voice and no Veo.
-Never commit `.env.local`.
+**You are the planner.** With no AI key on the server, split the script into shots yourself and send them with
+`from-segments` / `create_blueprint_from_segments`; the server times, checks and renders them. No key needed.
+
+**Keys** are optional and the user saves them, never you: `npx -y github:Barskie/-Video-Architect setup` (hidden
+typing, saved to `~/.video-architect/.env`, read by every mode). `GEMINI_API_KEY` is the only one that *watches*
+video (frames + audio), so footage tasks (`video`, rough cuts, reviews) need it, plus it gives the AI voice and Veo.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` let the server plan scripts itself. Without any key you
+still render with captions, title cards and the computer's built-in voice. Never commit `.env.local`.
 
 ## 2. Pick an interface
 
@@ -43,6 +47,8 @@ Never commit `.env.local`.
 | An agent with a shell in this repo (Claude Code, Grok Build, Codex, OpenClaw) | **CLI**: `npm run va -- <command>` — JSON on stdout |
 | An agent with a shell and no clone | **CLI via npx**: `npx -y github:Barskie/-Video-Architect <command>` |
 | Claude Code in this repo | MCP is pre-wired: `.mcp.json` starts the stdio server, tools appear as `video-architect` |
+| Claude Code anywhere | **Plugin**: `/plugin install video-architect --marketplace Barskie/-Video-Architect` (tools + skill) |
+| Codex | **Plugin**: `codex plugin marketplace add Barskie/-Video-Architect`, then install it from `/plugins`; or `codex mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp` |
 | Claude Desktop / Cursor / any local MCP client | stdio MCP: `{"command":"npx","args":["-y","github:Barskie/-Video-Architect","mcp"]}` — reads local files |
 | A hosted bot with no shell (Grok API, Claude API, ChatGPT) | **Remote MCP** at `https://<host>/mcp`, or REST (`/api/v1/openapi.json`) |
 | Grok Bot (its own cloud computer) | **stdio MCP by command** `npx -y github:Barskie/-Video-Architect mcp` + the skill in `plugins/video-architect/` |

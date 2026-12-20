@@ -1,11 +1,12 @@
 /**
- * OpenRouter as the script planner: any chat model on OpenRouter (Grok,
- * Claude, GPT, Gemini, Llama…) can split a script into shots. Video watching,
- * Gemini voice and Veo still need GEMINI_API_KEY.
+ * Script planners other than Gemini. OpenRouter (any model it hosts) and OpenAI
+ * share the Chat Completions format; Claude lives in ./anthropic. Video
+ * watching, Gemini voice and Veo still need GEMINI_API_KEY.
  */
 import { BlueprintDraftSchema, buildArchitectPrompt, type BlueprintDraft, type ProductionSettings } from "../src/core";
 import { createGeminiPlanner, geminiConfigFromEnv, LlmError, SCRIPT_SCHEMA, type Planner } from "./gemini";
 import { envKey } from "./env";
+import { anthropicConfigFromEnv, createAnthropicPlan } from "./anthropic";
 
 type Env = Record<string, string | undefined>;
 
@@ -15,6 +16,12 @@ export interface OpenRouterConfig {
   origin: string;
   timeoutMs: number;
   maxAttempts: number;
+  /** Full Chat Completions URL; defaults to OpenRouter's. */
+  endpoint?: string;
+  /** Name used in error messages. */
+  label?: string;
+  /** Omitted for reasoning models, which reject it. */
+  temperature?: number;
 }
 
 export function openRouterConfigFromEnv(env: Env = process.env): OpenRouterConfig {
@@ -25,6 +32,23 @@ export function openRouterConfigFromEnv(env: Env = process.env): OpenRouterConfi
     origin: (env.OPENROUTER_API_ORIGIN || "https://openrouter.ai").replace(/\/$/, ""),
     timeoutMs: Number(env.OPENROUTER_TIMEOUT_MS) || 120_000,
     maxAttempts: Number(env.OPENROUTER_MAX_ATTEMPTS) || 3,
+    temperature: 0.7,
+  };
+}
+
+export const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
+
+/** OpenAI directly (OPENAI_API_KEY), through the same Chat Completions code. */
+export function openAiConfigFromEnv(env: Env = process.env): OpenRouterConfig {
+  const base = (env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
+  return {
+    apiKey: envKey(env.OPENAI_API_KEY),
+    model: env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+    origin: new URL(base).origin,
+    endpoint: `${base}/chat/completions`,
+    label: "OpenAI",
+    timeoutMs: Number(env.OPENAI_TIMEOUT_MS) || 300_000,
+    maxAttempts: Number(env.OPENAI_MAX_ATTEMPTS) || 3,
   };
 }
 
@@ -54,15 +78,16 @@ export function extractJson(text: string): unknown {
 }
 
 export function createOpenRouterPlan(cfg: OpenRouterConfig, fetchImpl: typeof fetch = fetch) {
+  const label = cfg.label ?? "OpenRouter";
   async function once(script: string, settings: ProductionSettings): Promise<BlueprintDraft> {
     let res: Response;
     try {
-      res = await fetchImpl(`${cfg.origin}/api/v1/chat/completions`, {
+      res = await fetchImpl(cfg.endpoint ?? `${cfg.origin}/api/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json", "X-Title": "Video Architect" },
         body: JSON.stringify({
           model: cfg.model,
-          temperature: 0.7,
+          ...(cfg.temperature === undefined ? {} : { temperature: cfg.temperature }),
           messages: [
             { role: "system", content: "Reply with one JSON object that matches the requested schema. No prose." },
             { role: "user", content: buildArchitectPrompt(script, settings) },
@@ -72,19 +97,19 @@ export function createOpenRouterPlan(cfg: OpenRouterConfig, fetchImpl: typeof fe
         signal: AbortSignal.timeout(cfg.timeoutMs),
       });
     } catch (err) {
-      throw new LlmError(`OpenRouter request failed: ${err instanceof Error ? err.message : err}`, true);
+      throw new LlmError(`${label} request failed: ${err instanceof Error ? err.message : err}`, true);
     }
     const text = await res.text();
     if (!res.ok) {
-      throw new LlmError(`OpenRouter request failed (${res.status}): ${text.slice(0, 300)}`, res.status === 429 || res.status >= 500);
+      throw new LlmError(`${label} request failed (${res.status}): ${text.slice(0, 300)}`, res.status === 429 || res.status >= 500);
     }
     let content: unknown;
     try {
       content = JSON.parse(text)?.choices?.[0]?.message?.content;
     } catch {
-      throw new LlmError("OpenRouter returned an unreadable response.", true);
+      throw new LlmError(`${label} returned an unreadable response.`, true);
     }
-    if (typeof content !== "string" || !content.trim()) throw new LlmError("OpenRouter returned an empty reply.", true);
+    if (typeof content !== "string" || !content.trim()) throw new LlmError(`${label} returned an empty reply.`, true);
     const result = BlueprintDraftSchema.safeParse(extractJson(content));
     if (!result.success) {
       const issue = result.error.issues[0];
@@ -108,17 +133,32 @@ export function createOpenRouterPlan(cfg: OpenRouterConfig, fetchImpl: typeof fe
   };
 }
 
+export const PLANNER_IDS = ["gemini", "anthropic", "openai", "openrouter"] as const;
+export type PlannerId = (typeof PLANNER_IDS)[number];
+
 /**
- * The planner the app uses. Gemini plans scripts when GEMINI_API_KEY is set
- * (unless PLANNER=openrouter); otherwise OpenRouter does, if it has a key.
- * Video watching, Gemini voice and Veo are only offered when Gemini is set up.
+ * The planner the app uses: PLANNER (gemini | anthropic | openai | openrouter) when
+ * that one has a key, otherwise the first with a key in that order. Gemini's
+ * extra powers (watching video, voice, Veo) stay available whenever GEMINI_API_KEY
+ * is set, whichever model plans scripts.
  */
 export function createPlanner(env: Env = process.env, fetchImpl: typeof fetch = fetch): Planner {
   const gemini = createGeminiPlanner(geminiConfigFromEnv());
+  const claude = anthropicConfigFromEnv(env);
+  const openai = openAiConfigFromEnv(env);
   const or = openRouterConfigFromEnv(env);
-  if (!or.apiKey) return gemini;
-  if (gemini.available && env.PLANNER !== "openrouter") return gemini;
+  const available: Record<PlannerId, boolean> = {
+    gemini: gemini.available,
+    anthropic: Boolean(claude.apiKey),
+    openai: Boolean(openai.apiKey),
+    openrouter: Boolean(or.apiKey),
+  };
+  const wanted = env.PLANNER as PlannerId | undefined;
+  const choice = wanted && available[wanted] ? wanted : PLANNER_IDS.find((id) => available[id]);
+  if (!choice || choice === "gemini") return gemini;
   // Without a Gemini key, drop Gemini-only features so nothing offers them.
   const base: Partial<Planner> = gemini.available ? gemini : {};
-  return { ...base, available: true, provider: "openrouter", model: or.model, plan: createOpenRouterPlan(or, fetchImpl) };
+  if (choice === "anthropic") return { ...base, available: true, provider: "anthropic", model: claude.model, plan: createAnthropicPlan(claude) };
+  const cfg = choice === "openai" ? openai : or;
+  return { ...base, available: true, provider: choice, model: cfg.model, plan: createOpenRouterPlan(cfg, fetchImpl) };
 }

@@ -13,7 +13,8 @@ import type { Planner } from "../server/gemini";
 import { configuredGenerators, findOutputUrl, pickGenerator, type MediaGenerator } from "../server/generators";
 import { JobQueue } from "../server/jobs";
 import { MediaStore } from "../server/media";
-import { createOpenRouterPlan, createPlanner, extractJson, openRouterConfigFromEnv, toJsonSchema } from "../server/openrouter";
+import { createOpenRouterPlan, createPlanner, extractJson, openAiConfigFromEnv, openRouterConfigFromEnv, toJsonSchema } from "../server/openrouter";
+import { anthropicConfigFromEnv, createAnthropicPlan, toStrictJsonSchema, type AnthropicLike } from "../server/anthropic";
 import { ArchitectService } from "../server/service";
 import { BlueprintStore } from "../server/store";
 import { SCRIPT_SCHEMA } from "../server/gemini";
@@ -205,6 +206,85 @@ describe("OpenRouter planner", () => {
       expect(caps.aiPlanner).toEqual({ provider: "openrouter", model: "openrouter/auto" });
       expect(caps.videoUnderstanding).toBeNull();
       expect(createPlanner({}, f).available).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("Claude and OpenAI planners", () => {
+  const settings = ProductionSettingsSchema.parse({});
+  const draft = { title: "T", overallTone: "calm", segments: [{ segment: "Hello there.", visualConcept: "wave" }] };
+
+  function fakeClaude(replies: Array<Partial<{ stop_reason: string; text: string; category: string }>>) {
+    const bodies: Record<string, unknown>[] = [];
+    let i = 0;
+    const client: AnthropicLike = {
+      beta: {
+        messages: {
+          create: (async (body: Record<string, unknown>) => {
+            bodies.push(body);
+            const r = replies[Math.min(i++, replies.length - 1)];
+            return {
+              stop_reason: r.stop_reason ?? "end_turn",
+              stop_details: r.category ? { type: "refusal", category: r.category } : null,
+              content: r.text === undefined ? [] : [{ type: "text", text: r.text }],
+            };
+          }) as never,
+        },
+      },
+    };
+    return { client, bodies };
+  }
+
+  it("Claude: strict JSON schema, fallbacks on, validated draft", async () => {
+    const { client, bodies } = fakeClaude([{ text: JSON.stringify(draft) }]);
+    const cfg = anthropicConfigFromEnv({ ANTHROPIC_API_KEY: "k" });
+    expect(cfg.model).toBe("claude-opus-5-5");
+    const out = await createAnthropicPlan(cfg, client)("Hello there.", settings);
+    expect(out.segments[0].segment).toBe("Hello there.");
+    const body = bodies[0] as { model: string; fallbacks: string; betas: string[]; output_config: { effort: string; format: { type: string; schema: Record<string, unknown> } } };
+    expect(body.model).toBe("claude-opus-5-5");
+    expect(body.fallbacks).toBe("default");
+    expect(body.betas).toContain("server-side-fallback-2026-07-01");
+    expect(body.output_config.effort).toBe("medium");
+    expect(body.output_config.format.type).toBe("json_schema");
+    const schema = toStrictJsonSchema(SCRIPT_SCHEMA) as { additionalProperties: boolean; properties: { segments: { items: { additionalProperties: boolean; type: string } } } };
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.segments.items).toMatchObject({ type: "object", additionalProperties: false });
+  });
+
+  it("Claude: retries bad output once, reports a refusal without retrying", async () => {
+    const bad = fakeClaude([{ text: "{\"title\":1}" }, { text: JSON.stringify(draft) }]);
+    await expect(createAnthropicPlan(anthropicConfigFromEnv({ ANTHROPIC_API_KEY: "k" }), bad.client)("x", settings)).resolves.toMatchObject({ title: "T" });
+    expect(bad.bodies.length).toBe(2);
+    const no = fakeClaude([{ stop_reason: "refusal", category: "cyber" }]);
+    await expect(createAnthropicPlan(anthropicConfigFromEnv({ ANTHROPIC_API_KEY: "k" }), no.client)("x", settings)).rejects.toThrow(/declined.*cyber/);
+    expect(no.bodies.length).toBe(1);
+  });
+
+  it("OpenAI: Chat Completions at api.openai.com, no temperature", async () => {
+    const { f, calls } = fakeFetch([["https://api.openai.com/v1/chat/completions", () => json({ choices: [{ message: { content: JSON.stringify(draft) } }] })]]);
+    const cfg = openAiConfigFromEnv({ OPENAI_API_KEY: "sk-test" });
+    expect(cfg.model).toBe("gpt-6.2-sol");
+    const out = await createOpenRouterPlan(cfg, f)("Hello there.", settings);
+    expect(out.title).toBe("T");
+    expect(calls[0].headers.authorization).toBe("Bearer sk-test");
+    expect(calls[0].body).toMatchObject({ model: "gpt-6.2-sol", response_format: { type: "json_schema" } });
+    expect((calls[0].body as Record<string, unknown>).temperature).toBeUndefined();
+  });
+
+  it("picks the planner from the keys that are set, PLANNER first", () => {
+    vi.stubEnv("GEMINI_API_KEY", "");
+    try {
+      expect(createPlanner({ ANTHROPIC_API_KEY: "a", OPENAI_API_KEY: "o" }).provider).toBe("anthropic");
+      expect(createPlanner({ ANTHROPIC_API_KEY: "a", OPENAI_API_KEY: "o", PLANNER: "openai" }).provider).toBe("openai");
+      expect(createPlanner({ OPENAI_API_KEY: "o", OPENROUTER_API_KEY: "r" }).provider).toBe("openai");
+      expect(createPlanner({ OPENROUTER_API_KEY: "r", PLANNER: "anthropic" }).provider).toBe("openrouter"); // no Claude key: next available
+      const claude = createPlanner({ ANTHROPIC_API_KEY: "a" });
+      expect(claude.model).toBe("claude-opus-5-5");
+      expect(claude.watch).toBeUndefined();
+      expect(createPlanner({ ANTHROPIC_API_KEY: "MY_ANTHROPIC_API_KEY" }).available).toBe(false);
     } finally {
       vi.unstubAllEnvs();
     }

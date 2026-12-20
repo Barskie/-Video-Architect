@@ -131,6 +131,7 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
       instructions:
         "Video Architect turns scripts into frame-accurate video production blueprints for AI editing pipelines. " +
         "Start with analyze_script (or create_blueprint_from_segments if you already split the script), or analyze_video when you have footage — Gemini watches the frames and audio. " +
+        "No AI key on the server? You are the planner: split the script into 2-4 s shots yourself (hook within 3-5 s, every word kept) and send them with create_blueprint_from_segments; the server times, checks and renders them. " +
         "Fix qa issues with edit_segments, " +
         "then export_blueprint: generation_jsonl for text-to-video jobs, otio/fcpxml/fcp7xml/edl for the NLE timeline, srt/vtt for captions. " +
         "To get an actual MP4 back: make_video (script or footage in, video out) or render_video for an existing blueprint. " +

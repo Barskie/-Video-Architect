@@ -13,13 +13,16 @@ Run `npm ci` first if `node_modules/` is missing. Outside a clone, use `npx -y g
 mention any `warnings`, and offer the QA and review steps below to improve it.
 
 1. **Check capabilities**: `get_capabilities` / `npm run va -- doctor`.
-   If `videoUnderstanding` is null, video tasks are unavailable. Tell the user to set `GEMINI_API_KEY` in `.env.local`.
+   If `aiPlanner` is null, plan the shots yourself (step 2, last bullet): no key needed.
+   If `videoUnderstanding` is null, video tasks are unavailable. The user can save `GEMINI_API_KEY` with
+   `npx -y github:Barskie/-Video-Architect setup` (hidden input; never ask for the key in chat).
    If `rendering.ffmpeg` is null, rendering is unavailable until ffmpeg is installed; plans and exports still work.
 2. **Plan**
    - Script: `analyze_script` / `npm run va -- analyze <file|-> --platform <p>`.
    - Footage: `analyze_video` task `plan_edit` / `npm run va -- video <url|file> --task plan_edit`.
      Gemini watches it, drops dead air and bad takes, and returns source in/out points.
-   - Already have segments: `create_blueprint_from_segments` / `npm run va -- from-segments draft.json`.
+   - Plan it yourself (best without a server key): split the script into 2-4 s shots, hook within 3-5 s, every word
+     kept, and send them to `create_blueprint_from_segments` / `npm run va -- from-segments draft.json`.
 3. **QA loop**: for every `qa` item with level `warning` or `error`, fix it with `edit_segments`
    (pass `expectedRevision`). The hook must finish within 3-5 s. Show the user the before and after.
 4. **B-roll**: attach the user's own clips or images with `add_media` + `edit_segments` `patch.media`

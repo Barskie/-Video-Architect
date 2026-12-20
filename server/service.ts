@@ -104,8 +104,8 @@ export class ArchitectService {
         gemini
           ? undefined
           : this.planner.available
-            ? "GEMINI_API_KEY is not set: video watching, Gemini voiceover and Veo are disabled (scripts are planned via OpenRouter)."
-            : "GEMINI_API_KEY is not set: AI script planning, video watching, Gemini voiceover and Veo B-roll are disabled. Heuristic planning, your own segments and rendering still work. (OPENROUTER_API_KEY also enables AI script planning.)",
+            ? `GEMINI_API_KEY is not set: video watching, Gemini voiceover and Veo are disabled (scripts are planned by ${this.planner.provider ?? "another model"}).`
+            : "No AI key is set. If you are an AI agent, plan the shots yourself and send them with create_blueprint_from_segments; the server times, checks and renders them. Otherwise scripts get offline heuristic planning. ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or GEMINI_API_KEY turns on server-side AI planning; only Gemini watches video.",
         gens.length ? undefined : "No B-roll generator configured: set FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET, OPENROUTER_API_KEY or GEMINI_API_KEY to generate clips, or attach your own media.",
         ff ? undefined : "ffmpeg not found: install it (or set FFMPEG_PATH) to render MP4s. Planning and timeline exports still work.",
       ]
@@ -310,13 +310,13 @@ export class ArchitectService {
     const extraQa: QaIssue[] = [];
 
     if (mode === "ai" && !this.planner.available) {
-      throw new ServiceError("AI mode requested but AI planning is not configured (set GEMINI_API_KEY or OPENROUTER_API_KEY). Use mode=heuristic or submit segments directly.", 503, "AI_UNAVAILABLE");
+      throw new ServiceError("AI mode requested but AI planning is not configured (set GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY). Use mode=heuristic, or plan the shots yourself and submit them with create_blueprint_from_segments.", 503, "AI_UNAVAILABLE");
     }
 
     if (mode !== "heuristic" && this.planner.available) {
       try {
         draft = await this.planner.plan(script, settings);
-        source = this.planner.provider === "openrouter" ? "openrouter" : "gemini";
+        source = (["openrouter", "anthropic", "openai"] as const).find((p) => p === this.planner.provider) ?? "gemini";
         const coverage = scriptCoverage(script, draft.segments.map((s) => s.segment).join(" "));
         if (coverage < 0.9) {
           extraQa.push({

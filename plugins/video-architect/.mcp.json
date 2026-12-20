@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "video-architect": {
+      "command": "npx",
+      "args": ["-y", "github:Barskie/-Video-Architect", "mcp"]
+    }
+  }
+}

@@ -1,8 +1,29 @@
-# Video Architect plugin (Grok Bot, Cursor)
+# Video Architect plugin (Claude Code, Codex, Grok Bot, Cursor)
 
 Gives an agent the `video-architect` MCP tools and a skill for using them. The server runs **on the agent's own
-computer** (`npx -y github:Barskie/-Video-Architect mcp`), so files you attach in chat, clips the agent generates,
-and the finished MP4 are all local. No public server needed.
+computer** (`npx -y github:Barskie/-Video-Architect mcp`), so your files, clips the agent generates, and the finished
+MP4 are all local. No public server needed, and no key needed: the agent can plan the shots itself.
+
+## Claude Code
+
+```text
+/plugin install video-architect --marketplace Barskie/-Video-Architect
+```
+
+## Codex
+
+```bash
+codex plugin marketplace add Barskie/-Video-Architect
+```
+then install **Video Architect** from `/plugins`. Tools only: `codex mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp`.
+
+## Keys on your computer (Claude Code, Codex)
+
+```bash
+npx -y github:Barskie/-Video-Architect setup
+```
+Hidden typing; saved to `~/.video-architect/.env`, which only you can read. In Claude Code you can run it from the
+prompt as `! npx -y github:Barskie/-Video-Architect setup`. Restart the session afterwards.
 
 ## Grok Bot: set it up by asking
 
@@ -29,15 +50,19 @@ Then just ask:
 
 | Key | What it adds |
 |---|---|
-| `GEMINI_API_KEY` | AI shot planning, watching footage, AI voiceover, Veo B-roll. Without it: offline planning, captions, title cards. |
-| `OPENROUTER_API_KEY` | Script planning with any OpenRouter model; OpenRouter image/video models for B-roll |
+| *(none)* | The agent plans the shots itself; captions, title cards, the computer's own voice |
+| `GEMINI_API_KEY` | Watching footage (rough cuts, reviews), AI voiceover, Veo B-roll, server-side planning |
+| `ANTHROPIC_API_KEY` | Server-side planning with Claude |
+| `OPENAI_API_KEY` | Server-side planning with OpenAI |
+| `OPENROUTER_API_KEY` | Server-side planning with any OpenRouter model; OpenRouter image/video models for B-roll |
 | `FAL_KEY` | fal.ai image/video models for B-roll (Veo, Kling, Seedance, Flux…) |
 | `HF_API_KEY_ID` + `HF_API_KEY_SECRET` | Higgsfield API models for B-roll |
 
-Give keys with the secure secret card, never in chat. B-roll can also come from the Bot's own image and video
+In Grok Bot, give keys with the secure secret card. Never paste a key into a chat. B-roll can also come from the Bot's own image and video
 creation, or from Higgsfield / OpenArt connectors: the skill covers all of these.
 
 ## Plugin layout
 
-`.cursor-plugin/plugin.json` (manifest), `mcp.json` (the stdio server), `skills/video-architect/SKILL.md`.
-The repo root's `.cursor-plugin/marketplace.json` lists it, so the repo can be imported as a plugin marketplace.
+`.claude-plugin/plugin.json` + `.mcp.json` (Claude Code, Codex), `.cursor-plugin/plugin.json` + `mcp.json`
+(Cursor, Grok Bot), and one shared `skills/video-architect/SKILL.md`. The repo root's `.claude-plugin/marketplace.json`
+and `.cursor-plugin/marketplace.json` list it, so the repo works as a plugin marketplace in each app.
