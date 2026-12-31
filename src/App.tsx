@@ -715,7 +715,7 @@ function RenderPanel(props: {
   const { blueprint, caps } = props;
   const rendering = caps?.rendering ?? null;
   const generators = caps?.generators ?? [];
-  const [opts, setOpts] = useState<RenderOptions>({ voiceover: 'auto', captions: true, titles: true, quality: 'draft', generateBroll: false, brollProvider: 'auto', brollKind: 'video' });
+  const [opts, setOpts] = useState<RenderOptions>({ voiceover: 'auto', captions: true, titles: true, quality: 'draft', findBroll: false, clipRights: 'reusable', generateBroll: false, brollProvider: 'auto', brollKind: 'video' });
   const chosenGen = (opts.brollProvider === 'auto' || !opts.brollProvider
     ? generators.find((g) => g.kinds.includes(opts.brollKind ?? 'video'))
     : generators.find((g) => g.provider === opts.brollProvider)) ?? null;
@@ -761,7 +761,8 @@ function RenderPanel(props: {
     }
   };
 
-  const toggle = (key: 'captions' | 'titles' | 'generateBroll') => setOpts((o) => ({ ...o, [key]: !o[key] }));
+  const readySources = (caps?.clipSources ?? []).filter((s) => s.ready).map((s) => s.source);
+  const toggle = (key: 'captions' | 'titles' | 'findBroll' | 'generateBroll') => setOpts((o) => ({ ...o, [key]: !o[key] }));
 
   return (
     <section className={cn(card, 'p-4 md:p-6 space-y-4')}>
@@ -807,6 +808,15 @@ function RenderPanel(props: {
             </div>
             <div className="space-y-1">
               <span className={cn(label, 'opacity-60')}>B-roll</span>
+              <label className={cn('flex items-center gap-2', !readySources.length && 'opacity-40')} title={readySources.length ? `Searches ${readySources.join(', ')} for every shot without footage. Free.` : 'No clip source is set up on the server'}>
+                <input type="checkbox" disabled={!readySources.length} checked={opts.findBroll} onChange={() => toggle('findBroll')} /> Find real clips (free)
+              </label>
+              {opts.findBroll && (
+                <select aria-label="Which clips may be used" className={input} value={opts.clipRights} onChange={(e) => setOpts({ ...opts, clipRights: e.target.value as RenderOptions['clipRights'] })}>
+                  <option value="reusable">Free-to-use clips only</option>
+                  <option value="any">Any clip (check rights yourself)</option>
+                </select>
+              )}
               <label className={cn('flex items-center gap-2', !generators.length && 'opacity-40')} title={generators.length ? 'Generates a clip or image for every shot without footage (billed by the provider).' : 'Set FAL_KEY, HF_API_KEY_ID/SECRET, OPENROUTER_API_KEY or GEMINI_API_KEY on the server'}>
                 <input type="checkbox" disabled={!generators.length} checked={opts.generateBroll} onChange={() => toggle('generateBroll')} /> Generate missing shots
               </label>
@@ -847,7 +857,7 @@ function RenderPanel(props: {
               {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clapperboard className="w-4 h-4" />}
               {running ? 'Rendering…' : job?.status === 'done' ? 'Render again' : 'Render MP4'}
             </button>
-            {cards > 0 && !opts.generateBroll && (
+            {cards > 0 && !opts.generateBroll && !opts.findBroll && (
               <span className="text-[10px] opacity-60">{cards} of {blueprint.segments.length} shots have no footage yet and render as captioned cards.</span>
             )}
           </div>
@@ -872,6 +882,7 @@ function RenderPanel(props: {
                 <p className="font-mono">
                   {job.video.width}×{job.video.height} · {job.video.durationSec}s · {(job.video.bytes / 1048576).toFixed(1)}MB
                   {job.voiceover ? ` · voice: ${job.voiceover}` : ''}
+                  {job.foundClips?.length ? ` · ${job.foundClips.length} clips found` : ''}
                   {job.generatedClips ? ` · ${job.generatedClips} generated (${job.generator?.provider ?? 'AI'})` : ''}
                 </p>
                 <a href={`${job.video.downloadUrl}?download=1`} className="inline-flex items-center gap-2 px-3 py-2 border-2 border-black text-[10px] font-black uppercase hover:bg-[#00FF00]">

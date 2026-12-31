@@ -64,6 +64,7 @@ export interface Capabilities {
     brollGeneration: { provider: string; model?: string } | null;
   } | null;
   generators?: BrollGenerator[];
+  clipSources?: { source: string; ready: boolean; needs?: string }[];
   notes?: string;
   modes: string[];
   mcp: string;
@@ -112,6 +113,8 @@ export interface RenderOptions {
   captions?: boolean;
   titles?: boolean;
   quality?: 'draft' | 'standard' | 'high';
+  findBroll?: boolean;
+  clipRights?: "reusable" | "any";
   generateBroll?: boolean;
   brollProvider?: 'auto' | BrollProvider;
   brollModel?: string;
@@ -133,6 +136,7 @@ export interface RenderView {
   video?: { downloadUrl: string; durationSec: number; width: number; height: number; bytes: number };
   voiceover?: string | null;
   generatedClips?: number;
+  foundClips?: { segmentId: string; title: string; rights: string }[];
   generator?: { provider: string; model: string };
   shots?: { id: string; picture: string; audio: string }[];
   warnings?: string[];

@@ -1,15 +1,17 @@
 {
   "name": "video-architect",
-  "owner": { "name": "Barskie" },
+  "owner": {
+    "name": "Barskie"
+  },
   "metadata": {
     "description": "Video Architect for Grok Bot and Cursor: script or footage in, finished MP4 out.",
-    "version": "2.3.0"
+    "version": "2.5.0"
   },
   "plugins": [
     {
       "name": "video-architect",
       "source": "./plugins/video-architect",
-      "description": "Turn a script or raw footage into a finished short video: shot plan with a 3-5 s hook, voiceover, captions, B-roll and an MP4, plus Premiere/Resolve/Final Cut timelines."
+      "description": "Find real B-roll on YouTube, Giphy, Pexels, Pixabay, Wikimedia and NASA for a script, a transcript or an edit in progress, and pull the exact seconds you need. Also turns a script or raw footage into a finished short video with a hook, voiceover and captions."
     }
   ]
 }

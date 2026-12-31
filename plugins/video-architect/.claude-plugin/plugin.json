@@ -1,0 +1,25 @@
+{
+  "name": "video-architect",
+  "displayName": "Video Architect",
+  "version": "2.5.0",
+  "description": "Find real B-roll on YouTube, Giphy, Pexels, Pixabay, Wikimedia and NASA for a script, a transcript or an edit in progress, and pull the exact seconds you need. Also turns a script or raw footage into a finished short video with a hook, voiceover and captions.",
+  "author": {
+    "name": "Barskie"
+  },
+  "homepage": "https://github.com/Barskie/-Video-Architect",
+  "repository": "https://github.com/Barskie/-Video-Architect",
+  "keywords": [
+    "b-roll",
+    "stock-footage",
+    "youtube",
+    "giphy",
+    "video",
+    "video-editing",
+    "shorts",
+    "tiktok",
+    "reels",
+    "captions",
+    "ffmpeg",
+    "mcp"
+  ]
+}

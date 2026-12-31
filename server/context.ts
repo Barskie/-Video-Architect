@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
 import { JobQueue } from "./jobs";
+import { clearBlankKeys, keysFile } from "./keys";
 import { MediaStore } from "./media";
 import { createPlanner } from "./openrouter";
 import { ArchitectService } from "./service";
@@ -20,12 +21,14 @@ export function dataHome(root: string): string {
 /** Loads env (cwd, repo, then ~/.video-architect) and wires the shared service. */
 export function createService(root = process.cwd()): ArchitectService {
   const home = dataHome(root);
+  clearBlankKeys();
   for (const file of [
     path.join(process.cwd(), ".env.local"),
     path.join(process.cwd(), ".env"),
     path.join(root, ".env.local"),
     path.join(root, ".env"),
     path.join(home, ".env"),
+    keysFile(), // where `setup` saves keys; read in every mode
   ]) {
     dotenv.config({ path: file, quiet: true });
   }

@@ -7,14 +7,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { ProductionSettingsSchema, SegmentDraftSchema, VideoTaskSchema } from "../src/core";
+import { SettingsPatchSchema, SegmentDraftSchema, VideoTaskSchema } from "../src/core";
 import { findFfmpeg } from "./ffmpeg";
 import { RenderRequestSchema } from "./pipeline";
 import { breakdownToMarkdown, reviewToMarkdown, writeBlueprintBundle } from "./reports";
 import type { ArchitectService } from "./service";
 import { parseVideoInput } from "./video";
 
-const Settings = ProductionSettingsSchema.partial().optional();
+const Settings = SettingsPatchSchema.optional();
 /**
  * true (default) renders outbox/<job>/video.mp4; false skips it; an object
  * sets render options (paths in it are relative to the inbox directory).

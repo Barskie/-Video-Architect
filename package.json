@@ -1,7 +1,7 @@
 {
   "name": "video-architect",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.5.0",
   "type": "module",
   "bin": {
     "video-architect": "bin/video-architect.mjs"
@@ -23,6 +23,7 @@
     "inbox": "tsx server/cli.ts inbox"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.23.0",
     "@google/genai": "^1.29.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@tailwindcss/vite": "^4.1.14",

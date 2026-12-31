@@ -36,6 +36,21 @@ const config: AppConfig = {
   maxUploadMb: 50, allowLocalFiles: false,
 };
 
+describe("settings from callers", () => {
+  it("vertical platforms come out 9:16, and changing one setting keeps the others (MCP and service)", async () => {
+    const service = new ArchitectService(new BlueprintStore(null), fakePlanner("none"));
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "t", version: "1" });
+    await Promise.all([createMcpServer(service, "http://x").connect(a), client.connect(b)]);
+    const call = async (name: string, args: Record<string, unknown>) => JSON.parse(((await client.callTool({ name, arguments: args })).content as { text: string }[])[0].text);
+    const bp = await call("analyze_script", { script: SCRIPT, settings: { platform: "tiktok", wordsPerMinute: 190 } });
+    expect(bp.settings).toMatchObject({ aspectRatio: "9:16", wordsPerMinute: 190 });
+    const re = await call("retime_blueprint", { blueprintId: bp.id, settings: { fps: 25 } });
+    expect(re.settings).toMatchObject({ fps: 25, aspectRatio: "9:16", wordsPerMinute: 190, platform: "tiktok" });
+    expect(service.createFromDraft({ draft: { title: "x", segments: [{ segment: "Hi." }] }, settings: { platform: "instagram_reels" } }).settings.aspectRatio).toBe("9:16");
+  });
+});
+
 describe("ArchitectService", () => {
   it("uses the AI planner and falls back to heuristics on failure", async () => {
     const ai = new ArchitectService(new BlueprintStore(null), fakePlanner("ok"));

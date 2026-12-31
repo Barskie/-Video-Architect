@@ -3,13 +3,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp, openServerRefusal, type AppConfig } from "../server/app";
 import type { Planner } from "../server/gemini";
 import { MediaStore } from "../server/media";
 import { ArchitectService } from "../server/service";
 import { BlueprintStore } from "../server/store";
-import { isPrivateAddress } from "../server/video";
+import { canUseEnvProxy } from "../server/proxy";
+import { assertPublicHost, isPrivateAddress } from "../server/video";
 
 const noPlanner: Planner = { available: false, model: "none", plan: async () => ({ segments: [] }) } as unknown as Planner;
 
@@ -117,5 +118,22 @@ describe("private address check", () => {
       expect(isPrivateAddress(ip), ip).toBe(true);
     }
     for (const ip of ["8.8.8.8", "2606:4700::1111", "::ffff:808:808"]) expect(isPrivateAddress(ip), ip).toBe(false);
+  });
+});
+
+describe("behind a proxy without DNS (cloud sandboxes)", () => {
+  it("lets the proxy resolve public names but still refuses private addresses and local names", async () => {
+    expect([canUseEnvProxy("22.21.0"), canUseEnvProxy("24.5.0"), canUseEnvProxy("26.0.0"), canUseEnvProxy("22.10.0"), canUseEnvProxy("20.19.0")]).toEqual([true, true, true, false, false]);
+    vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:9");
+    vi.stubEnv("NODE_USE_ENV_PROXY", "1");
+    try {
+      if (canUseEnvProxy()) await expect(assertPublicHost("https://no-such-host.invalid.example/")).resolves.toBeUndefined();
+      for (const url of ["https://127.0.0.1/", "https://169.254.169.254/", "https://metadata.google.internal/", "https://printer.local/", "https://intranet/"]) {
+        await expect(assertPublicHost(url), url).rejects.toThrow();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    await expect(assertPublicHost("https://no-such-host.invalid.example/")).rejects.toThrow();
   });
 });

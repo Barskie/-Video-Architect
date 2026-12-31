@@ -6,12 +6,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { ProductionSettingsSchema, type SegmentOperation, type VideoBlueprint } from "../src/core";
+import { SettingsPatchSchema, type SegmentOperation, type VideoBlueprint } from "../src/core";
+import { CLIP_SOURCES, ClipError, type Orientation } from "./clips";
 import { FfmpegError, findFfmpeg, FFMPEG_MISSING } from "./ffmpeg";
 import { GENERATOR_IDS, GenError, pickGenerator, pool } from "./generators";
 import type { RenderJobResult, JobUpdate } from "./jobs";
+import { defaultKitDir, writeKit, type KitInputs } from "./kit";
 import { MediaError } from "./media";
-import { renderBlueprint, segmentsMissingVisuals } from "./render";
+import { outputSize, renderBlueprint, segmentsMissingVisuals } from "./render";
 import type { ArchitectService } from "./service";
 import { ServiceError } from "./service";
 import { isYouTubeUrl } from "./video";
@@ -28,6 +30,15 @@ export const RenderRequestSchema = z.object({
   captions: z.boolean().default(true).describe("Burn in narration captions."),
   titles: z.boolean().default(true).describe("Burn in each shot's onScreenText."),
   quality: z.enum(["draft", "standard", "high"]).default("standard").describe("draft = 540p fast preview; standard/high = 1080p."),
+  findBroll: z
+    .boolean()
+    .default(false)
+    .describe("Fill shots that have no media with real clips found online (free). Runs before generateBroll. See clipSources and clipRights."),
+  clipSources: z.array(z.enum(CLIP_SOURCES)).optional().describe("Where findBroll looks. Default: every source that is set up."),
+  clipRights: z
+    .enum(["reusable", "any"])
+    .default("reusable")
+    .describe("findBroll: reusable = stock, public domain and Creative Commons only. any = also other people's YouTube videos and Giphy clips; use it only when the user asked for that."),
   generateBroll: z
     .boolean()
     .default(false)
@@ -61,7 +72,7 @@ export const MakeVideoSchema = RenderRequestSchema.extend({
     .describe("Raw footage → Gemini rough cut → rendered: media id, https URL or (local only) file path."),
   instructions: z.string().max(4000).optional().describe("Editing notes for footage, e.g. 'keep it under 45s'."),
   title: z.string().max(200).optional(),
-  settings: ProductionSettingsSchema.partial().optional(),
+  settings: SettingsPatchSchema.optional(),
 });
 export type MakeVideoRequest = z.input<typeof MakeVideoSchema>;
 
@@ -71,6 +82,8 @@ export interface PipelineContext {
   signal?: AbortSignal;
   /** Default output path when the request has none. */
   defaultOutput: string;
+  /** Receives what the render used (for edit kits). */
+  capture?: (inputs: KitInputs) => void;
 }
 
 function localOnly(value: string | undefined, field: string, ctx: PipelineContext) {
@@ -113,6 +126,58 @@ export async function renderPipeline(
         ? "This rough cut was planned from a YouTube link. Pass your own copy of the video as sourceMedia (upload it or give the file path) to render the real footage."
         : "No source footage attached; A-roll shots render as cards. Pass sourceMedia.",
     );
+  }
+
+  // ---- real clips found online
+  const foundClips: NonNullable<RenderJobResult["foundClips"]> = [];
+  if (req.findBroll) {
+    const { width, height } = outputSize(bp.settings.aspectRatio, "standard");
+    const orientation: Orientation = width > height * 1.1 ? "landscape" : height > width * 1.1 ? "portrait" : "square";
+    const missing = segmentsMissingVisuals(bp, req.brollDir, Boolean(sourcePath));
+    const ready = service.clips.status();
+    const usable = ready.filter((s) => s.ready && (!req.clipSources || req.clipSources.includes(s.source)));
+    if (!usable.length) {
+      warnings.push(`No clip source is set up: ${ready.filter((s) => !req.clipSources || req.clipSources.includes(s.source)).map((s) => `${s.source} needs ${s.needs}`).join("; ")}.`);
+    }
+    const exclude = new Set<string>();
+    let looked = 0;
+    const results = await pool(usable.length ? missing : [], 3, async (seg) => {
+      let why = "nothing suitable was found";
+      try {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const { clips } = await service.clips.options(
+            [...seg.stockQuery, seg.primarySubject],
+            { durationSec: seg.durationSec, orientation },
+            { sources: usable.map((s) => s.source), rights: req.clipRights, exclude },
+            1,
+            ctx.allowLocalFiles,
+          );
+          const hit = clips[0] && { clip: clips[0] };
+          if (!hit) break;
+          if (exclude.has(hit.clip.ref)) continue; // another shot just took it
+          exclude.add(hit.clip.ref);
+          try {
+            const rec = await service.clips.pull({ ref: hit.clip.ref, skipIntro: { knownDurationSec: hit.clip.durationSec }, durationSec: Math.ceil(seg.durationSec + 1) }, ctx.allowLocalFiles);
+            foundClips.push({ segmentId: seg.id, ref: hit.clip.ref, title: hit.clip.title, rights: hit.clip.rights });
+            return { op: "update", segmentId: seg.id, patch: { media: rec.id } } as SegmentOperation;
+          } catch (err) {
+            why = err instanceof Error ? err.message : String(err);
+          }
+        }
+      } catch (err) {
+        why = err instanceof ClipError || err instanceof Error ? err.message : String(err);
+      } finally {
+        looked++;
+        update({ stage: "clips", progress: (looked / Math.max(1, missing.length)) * 0.3, message: `Finding clips ${looked}/${missing.length}` });
+      }
+      warnings.push(`${seg.id}: no clip attached (${why}). Searched "${seg.stockQuery[0] ?? seg.primarySubject}".`);
+      return null;
+    });
+    const ops = results.filter((o): o is SegmentOperation => Boolean(o));
+    if (ops.length) bp = service.editSegments(bp.id, ops);
+    foundClips.sort((a, b) => a.segmentId.localeCompare(b.segmentId));
+    const check = foundClips.filter((c) => c.rights === "check").length;
+    if (check) warnings.push(`${check} clip(s) belong to someone else. Check you may use them before publishing.`);
   }
 
   // ---- generated B-roll (Veo, fal.ai, Higgsfield or OpenRouter)
@@ -228,10 +293,11 @@ export async function renderPipeline(
     if (err instanceof FfmpegError) throw new ServiceError(err.message, 500, "RENDER_FAILED");
     throw err;
   }
+  ctx.capture?.({ blueprint: bp, segments: result.segments, sourcePath, voiceover, musicPath, musicVolume: req.musicVolume, captions: req.captions, titles: req.titles });
   const cards = result.segments.filter((s) => s.picture === "card").length;
   if (cards > 0 && !req.generateBroll) {
     warnings.push(
-      `${cards} of ${result.segments.length} shots have no footage yet and render as text cards. Attach media (edit_segments patch {media}), drop <segmentId>.mp4 files in brollDir, or set generateBroll=true.`,
+      `${cards} of ${result.segments.length} shots have no footage yet and render as text cards. Attach media (edit_segments patch {media}), drop <segmentId>.mp4 files in brollDir, set findBroll=true for real clips, or generateBroll=true.`,
     );
   }
   return {
@@ -244,10 +310,37 @@ export async function renderPipeline(
     bytes: result.bytes,
     voiceover: voiceover ? provider : null,
     generatedClips,
+    ...(req.findBroll ? { foundClips } : {}),
     ...(generator ? { generator } : {}),
     segments: result.segments.map((s) => ({ id: s.id, picture: s.picture, audio: s.audio })),
     warnings: [...warnings, ...result.warnings],
   };
+}
+
+/** Blueprint → edit kit folder (clips, voice, captions, credits, edit.json) plus preview.mp4. Local only. */
+export async function kitPipeline(
+  service: ArchitectService,
+  blueprintId: string,
+  input: RenderRequest & { outputDir?: string },
+  ctx: Omit<PipelineContext, "defaultOutput" | "capture">,
+): Promise<RenderJobResult> {
+  if (!ctx.allowLocalFiles) throw new ServiceError("Edit kits are folders on your own computer: use the CLI or the stdio MCP server.", 400, "LOCAL_FILES_DISABLED");
+  const { outputDir, ...req } = input;
+  const dir = outputDir ? path.resolve(outputDir) : defaultKitDir(service.get(blueprintId).title);
+  if (fs.existsSync(dir) && fs.readdirSync(dir).length && !fs.existsSync(path.join(dir, "edit.json"))) {
+    throw new ServiceError(`${dir} already has other files in it. Choose a new or empty folder.`, 400, "INVALID_INPUT");
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const update = ctx.update ?? (() => {});
+  let used: KitInputs | undefined;
+  const result = await renderPipeline(service, blueprintId, { ...req, outputPath: path.join(dir, "preview.mp4") }, {
+    ...ctx,
+    defaultOutput: path.join(dir, "preview.mp4"),
+    capture: (i) => (used = i),
+    update: (p) => update(p.progress === undefined ? p : { ...p, progress: p.progress * 0.7 }),
+  });
+  const kit = await writeKit(dir, used!, service.media, (message, done, total) => update({ stage: "kit", progress: 0.7 + (done / total) * 0.3, message }));
+  return { ...result, kit: { dir: kit.dir, manifest: kit.manifest } };
 }
 
 /** Script or footage in, finished video out. */

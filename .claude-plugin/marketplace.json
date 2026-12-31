@@ -1,0 +1,17 @@
+{
+  "name": "video-architect",
+  "owner": {
+    "name": "Barskie"
+  },
+  "metadata": {
+    "description": "Video Architect for Claude Code and Codex: script or footage in, finished MP4 out.",
+    "version": "2.5.0"
+  },
+  "plugins": [
+    {
+      "name": "video-architect",
+      "source": "./plugins/video-architect",
+      "description": "Find real B-roll on YouTube, Giphy, Pexels, Pixabay, Wikimedia and NASA for a script, a transcript or an edit in progress, and pull the exact seconds you need. Also turns a script or raw footage into a finished short video with a hook, voiceover and captions."
+    }
+  ]
+}

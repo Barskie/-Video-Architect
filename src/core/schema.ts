@@ -34,6 +34,21 @@ export const ProductionSettingsSchema = z.object({
 export type ProductionSettings = z.infer<typeof ProductionSettingsSchema>;
 export type ProductionSettingsInput = z.input<typeof ProductionSettingsSchema>;
 
+/**
+ * Settings as callers send them: every field optional and NO defaults filled in.
+ * (`ProductionSettingsSchema.partial()` still applies defaults, which would hide what
+ * the caller left out: a platform couldn't choose the aspect ratio, and changing one
+ * setting would reset the rest.)
+ */
+export const SettingsPatchSchema = z.object(
+  Object.fromEntries(
+    Object.entries(ProductionSettingsSchema.shape).map(([key, field]) => {
+      const bare = (field instanceof z.ZodDefault ? field.removeDefault() : field) as z.ZodType;
+      return [key, bare.optional().describe(field.description ?? key)];
+    }),
+  ),
+) as unknown as z.ZodType<Partial<ProductionSettings>>;
+
 export const SearchLinksSchema = z.object({
   youtube: z.string(),
   movieClips: z.string(),
@@ -142,7 +157,7 @@ export const VideoBlueprintSchema = z.object({
   revision: z.number().int().positive(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  source: z.enum(["gemini", "openrouter", "gemini_video", "heuristic", "agent", "import"]),
+  source: z.enum(["gemini", "openrouter", "anthropic", "openai", "gemini_video", "heuristic", "agent", "import"]),
   title: z.string(),
   overallTone: z.string(),
   script: z.string(),

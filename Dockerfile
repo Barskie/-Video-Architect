@@ -13,13 +13,16 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
+# yt-dlp pulls YouTube clips (YouTube may still refuse cloud addresses).
+RUN VA_HOME=/opt/video-architect npx tsx server/cli.ts install-ytdlp
 
 ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
     VA_HOME=/data \
     TRUST_PROXY=true \
-    FFMPEG_PATH=/usr/bin/ffmpeg
+    FFMPEG_PATH=/usr/bin/ffmpeg \
+    YTDLP_PATH=/opt/video-architect/bin/yt-dlp
 VOLUME ["/data"]
 EXPOSE 8080
 CMD ["npx", "tsx", "server/index.ts"]

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -5,7 +7,7 @@ import {
   EXPORT_FORMATS,
   EXPORT_FORMAT_INFO,
   ExportFormatSchema,
-  ProductionSettingsSchema,
+  ProductionSettingsSchema, SettingsPatchSchema,
   ScriptSchema,
   SegmentDraftSchema,
   SegmentOperationSchema,
@@ -14,13 +16,16 @@ import {
 } from "../src/core";
 import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
 import type { RenderJob } from "./jobs";
+import { BrollRequestSchema } from "./broll";
+import { CLIP_SOURCES } from "./clips";
+import { pool } from "./generators";
 import { isMediaId } from "./media";
 import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
 import { segmentsMissingVisuals } from "./render";
 import { ArchitectService, ServiceError } from "./service";
 import { VideoInputError, parseVideoInput } from "./video";
 
-const SettingsInput = ProductionSettingsSchema.partial().optional().describe(
+const SettingsInput = SettingsPatchSchema.optional().describe(
   "Production settings (all optional): fps, aspectRatio, platform, wordsPerMinute, segmentMinSec, segmentMaxSec, hookMaxSec, targetDurationSec, generativeModel.",
 );
 const BlueprintId = z.string().describe("Blueprint id, e.g. bp_1a2b3c4d5e6f7a8b");
@@ -81,6 +86,8 @@ export function renderView(job: RenderJob, baseUrl: string, local: boolean) {
           blueprintRevision: result.blueprintRevision,
           voiceover: result.voiceover,
           generatedClips: result.generatedClips,
+          ...(result.foundClips ? { foundClips: result.foundClips } : {}),
+          ...(local && result.kit ? { kit: result.kit } : {}),
           ...(result.generator ? { generator: result.generator } : {}),
           shots: result.segments,
           warnings: result.warnings,
@@ -131,9 +138,13 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
       instructions:
         "Video Architect turns scripts into frame-accurate video production blueprints for AI editing pipelines. " +
         "Start with analyze_script (or create_blueprint_from_segments if you already split the script), or analyze_video when you have footage — Gemini watches the frames and audio. " +
+        "No AI key on the server? You are the planner: split the script into 2-4 s shots yourself (hook within 3-5 s, every word kept) and send them with create_blueprint_from_segments; the server times, checks and renders them. " +
         "Fix qa issues with edit_segments, " +
         "then export_blueprint: generation_jsonl for text-to-video jobs, otio/fcpxml/fcp7xml/edl for the NLE timeline, srt/vtt for captions. " +
         "To get an actual MP4 back: make_video (script or footage in, video out) or render_video for an existing blueprint. " +
+        "Just need B-roll for something the user is already editing? find_clips → look_at_clip → pull_clip work on their own, and broll_for_script takes a script or a timed transcript. " +
+        (options.allowLocalFiles ? "To edit with your own tools, make_edit_kit writes a folder with every clip, the voice, captions and an edit.json you can change and re-render. " : "") +
+        "Prefer real clips over generated ones: they're free. Respect rights: tell the user about clips marked check. " +
         "User's own files: add_media (url/path), or create_upload_link when you're in a chat app and the files are on the user's device. " +
         "B-roll: broll_jobs lists shots that need visuals with prompts; generate them with any image/video tools you have (e.g. Higgsfield, OpenArt, fal MCPs) and attach_media the result URLs, or render_video generateBroll=true to let the server generate them (veo/fal/higgsfield/openrouter). " +
         "Read the video-architect://guide resource for the full workflow.",
@@ -307,7 +318,7 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
         "Changes production settings (fps, aspect ratio, pace, segment bounds, targetDurationSec, generative model) and recomputes every timing. Segment ids are preserved.",
       inputSchema: {
         blueprintId: BlueprintId,
-        settings: ProductionSettingsSchema.partial(),
+        settings: SettingsPatchSchema,
         expectedRevision: ExpectedRevision,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -387,6 +398,9 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
     captions: renderShape.captions.optional(),
     titles: renderShape.titles.optional(),
     quality: renderShape.quality.optional(),
+    findBroll: renderShape.findBroll.optional(),
+    clipSources: renderShape.clipSources,
+    clipRights: renderShape.clipRights.optional(),
     generateBroll: renderShape.generateBroll.optional(),
     brollProvider: renderShape.brollProvider.optional(),
     brollModel: renderShape.brollModel,
@@ -448,6 +462,7 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
       description:
         "Renders a blueprint into a finished MP4 with ffmpeg: each shot uses its attached media, else the A-roll footage, else a captioned card; " +
         "narration is voiced (Gemini TTS, or the computer's voice) and shots are re-timed to the voice; captions and on-screen text are burned in. " +
+        "findBroll=true fills empty shots with real clips found online (free stock, public domain, Creative Commons; clipRights=any adds YouTube and Giphy). " +
         "generateBroll=true fills empty B-roll shots with generated clips or stills (paid) from brollProvider: veo, fal (fal.ai), higgsfield or openrouter — whichever the server has keys for. Returns a render job — " +
         (local ? "the finished file path and " : "") +
         "a downloadUrl once status is done.",
@@ -500,13 +515,232 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
     ({ renderId, waitSec }) => run(async () => renderView(await service.waitRender(renderId, (waitSec ?? defaultWait) * 1000), baseUrl, local)),
   );
 
+  // ------------------------------------------------- real clips (B-roll finder)
+
+  const trusted = local;
+  const status = service.clips.status();
+  const sourceNote = `Sources ready now: ${status.filter((s) => s.ready).map((s) => s.source).join(", ") || "none"}.` + (status.some((s) => !s.ready) ? ` Not set up: ${status.filter((s) => !s.ready).map((s) => s.source).join(", ")} (get_capabilities says what each needs).` : "");
+
+  server.registerTool(
+    "find_clips",
+    {
+      title: "Find real clips",
+      description:
+        "Searches YouTube, Giphy, Pexels, Pixabay, Wikimedia Commons and NASA for real footage. Works on its own: no script or blueprint needed. " +
+        "Use 2-4 concrete, filmable words. Returns refs for look_at_clip and pull_clip, plus a numbered picture of the thumbnails so you can choose by eye. " +
+        "rights: free = use it; credit = Creative Commons, name the author; check = someone else owns it (most YouTube and Giphy clips), so tell the user before they publish. " +
+        sourceNote,
+      inputSchema: {
+        query: z.string().min(1).max(200),
+        sources: z.array(z.enum(CLIP_SOURCES)).optional().describe("Default: all that are set up. giphy for memes and reactions, youtube for real events, people, movie or viral moments, pexels/pixabay for clean stock."),
+        kind: z.enum(["video", "image"]).optional().describe("Default video."),
+        orientation: z.enum(["landscape", "portrait", "square"]).optional().describe("portrait for 9:16 videos. Wide clips are cropped to fit, so it's a preference, not a must."),
+        rights: z.enum(["any", "reusable"]).optional().describe("reusable = only free and credit results (YouTube: Creative Commons videos). Default any."),
+        limit: z.number().int().min(1).max(40).optional().describe("Default 12."),
+        thumbnails: z.boolean().optional().describe("Include the picture of thumbnails. Default true."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ thumbnails, ...req }) => {
+      try {
+        const found = await service.withMedia(() => service.clips.find(req, trusted));
+        const sheet = thumbnails === false ? null : await service.clips.thumbnails(found.clips).catch(() => null);
+        const result = ok({
+          ...found,
+          clips: found.clips.map((c, i) => ({ n: i + 1, ...c })),
+          next: found.clips.length ? "look_at_clip to see frames of one, then pull_clip with its ref (and startSec/durationSec for the part you want)." : "Try simpler or different words, or other sources.",
+        });
+        if (sheet) result.content.push({ type: "image", data: sheet.toString("base64"), mimeType: "image/jpeg" });
+        return result;
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "look_at_clip",
+    {
+      title: "Look at a clip",
+      description:
+        "Shows frames of a video as one picture, each labelled with its time in seconds, so you can see what's in it, pick the exact moment to pull, or check a finished render. " +
+        "Works on a ref from find_clips, a med_ id, a rnd_ render, or an https link (YouTube too, up to 30 minutes long)" +
+        (local ? ", or a local file" : "") +
+        ". Zoom in with startSec and durationSec.",
+      inputSchema: {
+        clip: z.string().min(1).max(2000).describe("Ref (pexels:123, youtube:ID…), med_ id, rnd_ id, https link" + (local ? " or file path" : "")),
+        startSec: z.number().nonnegative().optional(),
+        durationSec: z.number().positive().optional(),
+        frames: z.number().int().min(1).max(24).optional().describe("Default 9."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ clip, ...opts }) => {
+      try {
+        const ref = clip.trim();
+        let file: string | undefined;
+        if (ref.startsWith("rnd_")) {
+          file = service.getRender(ref).result?.path;
+          if (!file) throw new ServiceError(`${ref} has no finished video yet.`, 404, "NOT_FOUND");
+        } else if (local && !isMediaId(ref) && !/^[a-z]+:/i.test(ref.replace(/^[a-z]:[\\/]/i, "/"))) {
+          file = (await service.withMedia(() => service.media.resolve(ref, { allowLocalFiles: true }))).path;
+        }
+        const r = await service.withMedia(() => service.clips.look({ ref, ...opts }, trusted, file));
+        const { image, ...info } = r;
+        const result = ok({ clip: ref, ...info });
+        result.content.push({ type: "image", data: image.toString("base64"), mimeType: "image/jpeg" });
+        return result;
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "pull_clip",
+    {
+      title: "Pull clips",
+      description:
+        "Downloads clips (or just the seconds you want) into the media library and returns med_ ids with their credit line. " +
+        "clip is a ref from find_clips or any https link: a YouTube, Vimeo, TikTok or X page, or a direct video/image file. " +
+        "Web videos are cut to 15 seconds unless you give durationSec. " +
+        (local ? "Give outputDir to also save the files in the user's project folder, for an edit you're making with other tools. " : "") +
+        "Give blueprintId and segmentId to put a clip straight on a shot.",
+      inputSchema: {
+        clips: z
+          .array(
+            z.object({
+              clip: z.string().min(1).max(2000),
+              startSec: z.number().nonnegative().optional(),
+              durationSec: z.number().positive().max(600).optional(),
+              segmentId: z.string().optional().describe("Shot to put it on (needs blueprintId)."),
+              name: z.string().max(100).optional().describe("File name to save as, without extension."),
+            }),
+          )
+          .min(1)
+          .max(20),
+        blueprintId: BlueprintId.optional(),
+        ...(local ? { outputDir: z.string().max(1000).optional().describe("Folder to save copies in.") } : {}),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (args) =>
+      run(async () => {
+        const { clips, blueprintId, outputDir } = args as typeof args & { outputDir?: string };
+        if (blueprintId) service.get(blueprintId);
+        if (clips.some((c) => c.segmentId) && !blueprintId) throw new ServiceError("segmentId needs blueprintId.", 400, "INVALID_INPUT");
+        const pulled = await pool(clips, 3, async (c) => {
+          try {
+            const rec = await service.withMedia(() => service.clips.pull({ ref: c.clip, startSec: c.startSec, durationSec: c.durationSec }, trusted));
+            const file = local && outputDir ? service.media.copyTo(rec.id, outputDir, c.name ?? path.parse(rec.name).name) : local ? service.media.filePath(rec.id) : undefined;
+            const { credit, sourceKey: _key, sourceUrl: _url, ...rest } = rec;
+            return { clip: c.clip, segmentId: c.segmentId, mediaId: rec.id, ...(file ? { file } : {}), kind: rest.kind, durationSec: rest.durationSec, width: rest.width, height: rest.height, credit };
+          } catch (err) {
+            return { clip: c.clip, segmentId: c.segmentId, error: err instanceof Error ? err.message : String(err) };
+          }
+        });
+        const ops = pulled.flatMap((p) => ("mediaId" in p && p.segmentId ? [{ op: "update" as const, segmentId: p.segmentId, patch: { media: p.mediaId } }] : []));
+        const bp = ops.length ? service.editSegments(blueprintId!, ops) : undefined;
+        if (pulled.every((p) => "error" in p)) throw new ServiceError(pulled.map((p) => `${p.clip}: ${(p as { error: string }).error}`).join("; "), 502, "PULL_FAILED");
+        return {
+          clips: pulled,
+          ...(bp ? { blueprintId: bp.id, revision: bp.revision } : {}),
+          ...(pulled.some((p) => "credit" in p && p.credit?.rights === "check") ? { note: "Some of these belong to someone else. Tell the user, so they can decide whether they may publish them." } : {}),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "broll_for_script",
+    {
+      title: "B-roll for a script or transcript",
+      description:
+        "Drop in a script or a transcript and get B-roll for it. A timed transcript (SRT, VTT, or [00:12] lines) keeps its times, so the clips can be laid over a video that's already edited. " +
+        "For the best matches, read the text yourself and pass moments with your own search words; text alone falls back to keywords. " +
+        "mode=options lists clips per moment for you to choose from; mode=pull downloads the best one for each" +
+        (local ? " (outputDir saves the files with broll.json, which has the placement times, and credits.md)" : "") +
+        ". Nothing is rendered. The returned blueprintId also works with render_video" + (local ? " and make_edit_kit" : "") + ".",
+      inputSchema: {
+        text: BrollRequestSchema.shape.text,
+        moments: BrollRequestSchema.shape.moments,
+        title: BrollRequestSchema.shape.title,
+        settings: SettingsInput,
+        mode: BrollRequestSchema.shape.mode.optional(),
+        optionsPerMoment: BrollRequestSchema.shape.optionsPerMoment.optional(),
+        maxMoments: BrollRequestSchema.shape.maxMoments.optional(),
+        sources: BrollRequestSchema.shape.sources,
+        rights: BrollRequestSchema.shape.rights,
+        ...(local ? { outputDir: BrollRequestSchema.shape.outputDir, transcriptPath: z.string().max(1000).optional().describe("Read text from this file instead (.txt, .md, .srt, .vtt).") } : {}),
+        waitSec: WaitSec,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    (args) =>
+      run(async () => {
+        const { waitSec, transcriptPath, ...req } = args as typeof args & { transcriptPath?: string };
+        if (transcriptPath) {
+          if (req.text) throw new ServiceError("Give text or transcriptPath, not both.", 400, "INVALID_INPUT");
+          if (!/\.(txt|md|srt|vtt)$/i.test(transcriptPath)) throw new ServiceError("transcriptPath must be a .txt, .md, .srt or .vtt file.", 400, "INVALID_INPUT");
+          req.text = fs.readFileSync(path.resolve(transcriptPath), "utf8");
+        }
+        const job = service.startBroll(req, { allowLocalFiles: local });
+        return renderView(await service.waitRender(job.id, (waitSec ?? defaultWait) * 1000), baseUrl, local);
+      }),
+  );
+
+  if (local) {
+    server.registerTool(
+      "make_edit_kit",
+      {
+        title: "Make an edit kit folder",
+        description:
+          "Turns a blueprint into a folder you can edit in: edit.json (the timeline), one ready clip per shot, originals, narration audio, captions, credits.md and preview.mp4. " +
+          "Change edit.json and call render_edit_kit for a new MP4, or use the files with ffmpeg, Remotion, HyperFrames or your own tools. EDITING.md in the folder explains it. " +
+          "Same options as render_video; findBroll=true fills empty shots with real clips first.",
+        inputSchema: {
+          blueprintId: BlueprintId,
+          outputDir: z.string().max(1000).describe("New or empty folder in the user's project, e.g. /path/to/project/edits/my-video."),
+          ...Object.fromEntries(Object.entries(renderInput).filter(([k]) => k !== "outputPath")) as Omit<typeof renderInput, "outputPath">,
+          waitSec: WaitSec,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      ({ blueprintId, waitSec, ...req }) =>
+        run(async () => {
+          const job = service.startKit(blueprintId, req, { allowLocalFiles: true });
+          return renderView(await service.waitRender(job.id, (waitSec ?? defaultWait) * 1000), baseUrl, true);
+        }),
+    );
+
+    server.registerTool(
+      "render_edit_kit",
+      {
+        title: "Render an edit kit",
+        description: "Makes the MP4 again from a kit folder's edit.json after you changed it (order, lengths, clips, text, music). quality=draft is quick.",
+        inputSchema: {
+          dir: z.string().min(1).max(1000).describe("The kit folder."),
+          outputPath: z.string().max(1000).optional().describe("Default: final.mp4 in the folder."),
+          quality: renderShape.quality.optional(),
+          waitSec: WaitSec,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      ({ dir, waitSec, ...opts }) =>
+        run(async () => {
+          const job = service.startKitRender(dir, opts);
+          return renderView(await service.waitRender(job.id, (waitSec ?? defaultWait) * 1000), baseUrl, true);
+        }),
+    );
+  }
+
   server.registerTool(
     "broll_jobs",
     {
       title: "List shots that need B-roll",
       description:
-        "Shots with no picture yet, with a ready-to-use text-to-image/video prompt, duration and aspect ratio for each. " +
-        "Generate them with any image/video tool you have (Higgsfield, OpenArt, fal, Runway MCPs…), then attach the results with attach_media. " +
+        "Shots with no picture yet, with search words for find_clips and a ready-to-use text-to-image/video prompt, duration and aspect ratio for each. " +
+        "Real clips first: find_clips and pull_clip are free. To generate instead: " +
+        "generate them with any image/video tool you have (Higgsfield, OpenArt, fal, Runway MCPs…), then attach the results with attach_media. " +
         "Or let the server do it: render_video generateBroll=true (configuredGenerators lists the providers it has keys for).",
       inputSchema: { blueprintId: BlueprintId },
       annotations: readOnly,
@@ -524,13 +758,15 @@ export function createMcpServer(service: ArchitectService, baseUrl: string, opti
             segmentId: s.id,
             durationSec: s.durationSec,
             prompt: s.generationPrompt,
+            searchQueries: s.stockQuery,
+            ...(s.memeReference ? { memeReference: s.memeReference } : {}),
             ...(s.negativePrompt ? { negativePrompt: s.negativePrompt } : {}),
             visualConcept: s.visualConcept,
             narration: s.segment,
           })),
           configuredGenerators: service.generators().map((g) => ({ provider: g.id, kinds: g.kinds, models: g.models })),
           next: shots.length
-            ? "Generate each shot (video or image) with your own tools, then call attach_media {blueprintId, items:[{segmentId, media:<https URL>}]}. Or render_video with generateBroll=true."
+            ? "Find real clips (find_clips, then pull_clip with blueprintId and segmentId), or generate each shot (video or image) with your own tools, then call attach_media {blueprintId, items:[{segmentId, media:<https URL>}]}. Or render_video with generateBroll=true."
             : "Every shot has a picture. Call render_video.",
         };
       }),

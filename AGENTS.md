@@ -15,6 +15,15 @@ npx -y github:Barskie/-Video-Architect make script.txt -o video.mp4 --platform t
 npm run va -- make ./raw-footage.mov -o cut.mp4 --instructions "under 45s"            # inside a clone
 ```
 
+**Just need clips?** (works next to any edit, no plan or render)
+
+```bash
+npx -y github:Barskie/-Video-Architect clips find "crowded subway platform"       # refs from every ready source
+npx -y github:Barskie/-Video-Architect clips look youtube:ID -o frames.jpg         # open the picture: frames + times
+npx -y github:Barskie/-Video-Architect clips pull youtube:ID --start 42 --duration 4 -o ./broll
+npx -y github:Barskie/-Video-Architect broll transcript.srt -o ./broll             # clips + broll.json (times) + credits.md
+```
+
 Then give the user the MP4 path (or, from a remote server, `video.downloadUrl`).
 
 ## 1. Setup (once per checkout)
@@ -31,10 +40,14 @@ No clone? Every command also runs as `npx -y github:Barskie/-Video-Architect <co
 **ffmpeg** renders videos. `npm install` fetches a static build when it can; otherwise install it
 (`brew install ffmpeg`, `sudo apt install ffmpeg`, `winget install ffmpeg`) or set `FFMPEG_PATH`.
 
-**GEMINI_API_KEY matters.** Gemini is the model that *watches* video (frames + audio), so every video
-task needs it. Without a key you still get heuristic script planning and can submit your own segments,
-and render with the computer's built-in voice, but there is no AI planning, no video understanding, no Gemini voice and no Veo.
-Never commit `.env.local`.
+**You are the planner.** With no AI key on the server, split the script into shots yourself and send them with
+`from-segments` / `create_blueprint_from_segments`; the server times, checks and renders them. No key needed.
+
+**Keys** are optional and the user saves them, never you: `npx -y github:Barskie/-Video-Architect setup` (hidden
+typing, saved to `~/.video-architect/.env`, read by every mode). `GEMINI_API_KEY` is the only one that *watches*
+video (frames + audio), so footage tasks (`video`, rough cuts, reviews) need it, plus it gives the AI voice and Veo.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` let the server plan scripts itself. Without any key you
+still render with captions, title cards and the computer's built-in voice. Never commit `.env.local`.
 
 ## 2. Pick an interface
 
@@ -43,6 +56,8 @@ Never commit `.env.local`.
 | An agent with a shell in this repo (Claude Code, Grok Build, Codex, OpenClaw) | **CLI**: `npm run va -- <command>` — JSON on stdout |
 | An agent with a shell and no clone | **CLI via npx**: `npx -y github:Barskie/-Video-Architect <command>` |
 | Claude Code in this repo | MCP is pre-wired: `.mcp.json` starts the stdio server, tools appear as `video-architect` |
+| Claude Code anywhere | **Plugin**: `/plugin install video-architect --marketplace Barskie/-Video-Architect` (tools + skill) |
+| Codex | **Plugin**: `codex plugin marketplace add Barskie/-Video-Architect`, then install it from `/plugins`; or `codex mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp` |
 | Claude Desktop / Cursor / any local MCP client | stdio MCP: `{"command":"npx","args":["-y","github:Barskie/-Video-Architect","mcp"]}` — reads local files |
 | A hosted bot with no shell (Grok API, Claude API, ChatGPT) | **Remote MCP** at `https://<host>/mcp`, or REST (`/api/v1/openapi.json`) |
 | Grok Bot (its own cloud computer) | **stdio MCP by command** `npx -y github:Barskie/-Video-Architect mcp` + the skill in `plugins/video-architect/` |
@@ -84,6 +99,19 @@ npm run va -- render bp_xxx -o video.mp4                # render an existing blu
 #   --generate-broll --max-clips 4 (generates empty shots; costs money)  --music bed.mp3 --music-volume 0.15
 #   --broll-provider auto|veo|fal|higgsfield|openrouter  --broll-model <id>  --broll-kind video|image
 
+#   --find-broll [--sources pexels,wikimedia] [--rights any]   (real clips for empty shots; free)
+
+# Real clips (sources: youtube giphy pexels pixabay wikimedia nasa, or any https link)
+npm run va -- clips find "words" --rights reusable --orientation portrait
+npm run va -- clips look <ref|link|file> -o frames.jpg --start 10 --duration 5
+npm run va -- clips pull <ref|link>... --start 12 --duration 4 -o ./broll
+npm run va -- broll script.txt|transcript.srt [-o ./broll]     # no -o = list options per moment
+npm run va -- install-ytdlp                                     # needed for YouTube and other sites
+
+# Edit kit: a folder to edit in
+npm run va -- kit bp_xxx|script.txt -o ./edits/name --find-broll
+npm run va -- render-kit ./edits/name -o final.mp4              # after changing edit.json
+
 # Your own media
 npm run va -- media add ~/clips/city.mp4                # → med_… (registered in place; --copy to copy it)
 npm run va -- media list
@@ -96,9 +124,10 @@ Operations for `edit`: `update {segmentId, patch}`, `insert {afterSegmentId?, se
 Errors go to stderr as `{"error":{"code","message"}}` with exit code 1.
 Codes: `AI_UNAVAILABLE` (no key), `AI_FAILED`, `INVALID_VIDEO`, `INVALID_INPUT`, `NOT_FOUND`, `REVISION_CONFLICT`,
 `FFMPEG_MISSING` (install ffmpeg), `INVALID_MEDIA`, `LOCAL_FILES_DISABLED` (a remote server can't read your paths:
-upload the file instead), `VOICE_UNAVAILABLE`, `RENDER_FAILED`.
+upload the file instead), `VOICE_UNAVAILABLE`, `RENDER_FAILED`, `CLIP_SOURCE_UNAVAILABLE` (needs a key), `YTDLP_MISSING`
+(run `install-ytdlp`), `PULL_FAILED`.
 
-**MCP equivalents:** `make_video {script|video}`, `render_video {blueprintId}`, `get_render {renderId, waitSec}`,
+**MCP equivalents:** `find_clips`, `look_at_clip`, `pull_clip`, `broll_for_script`, `make_edit_kit`, `render_edit_kit`, `make_video {script|video}`, `render_video {blueprintId}`, `get_render {renderId, waitSec}`,
 `add_media {filePath|url|base64}`, `list_media`, `broll_jobs`, `attach_media`, and for chat apps whose user's files
 aren't on the server, `create_upload_link` → send the user the URL → `get_upload`. Render tools wait up to `waitSec` and otherwise return a
 `renderId` to poll. Locally the result has `video.path`; remotely, `video.downloadUrl`.
@@ -111,7 +140,8 @@ aren't on the server, `create_upload_link` → send the user the URL → `get_up
    - `SEGMENT_TOO_LONG`: split it at a natural phrase.
    - `SCRIPT_MISMATCH`: the AI dropped or rewrote lines. Restore them.
    - `PACE_TOO_FAST`: trim the script or raise `--target`.
-3. **B-roll**: attach the user's clips/images with `attach` (or `edit` with `patch.media`), let a provider fill empty
+3. **B-roll**: real clips first (`clips find|look|pull`, or `--find-broll`). Tell the user about clips marked `check`:
+   someone else owns them. Or attach the user's clips/images with `attach` (or `edit` with `patch.media`), let a provider fill empty
    shots with `render --generate-broll --broll-provider veo|fal|higgsfield|openrouter`, or `export <id> generation_jsonl`
    and run each line through any text-to-video model, saving the result as its `outputFile` (`<segmentId>.mp4`) in a
    `--broll-dir`. Over MCP with your own generators (Higgsfield / OpenArt / fal MCPs): `broll_jobs` → generate →

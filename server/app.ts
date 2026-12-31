@@ -8,7 +8,7 @@ import { z } from "zod";
 import {
   BlueprintDraftSchema,
   ExportFormatSchema,
-  ProductionSettingsSchema,
+  ProductionSettingsSchema, SettingsPatchSchema,
   ScriptSchema,
   SegmentDraftSchema,
   SegmentOperationSchema,
@@ -18,6 +18,8 @@ import {
   exportBlueprint,
   segmentToDraft,
 } from "../src/core";
+import { BrollRequestSchema } from "./broll";
+import { CLIP_SOURCES } from "./clips";
 import { APP_NAME, APP_VERSION, agentGuide } from "./guide";
 import { JobQueue } from "./jobs";
 import { createMcpServer, renderView, summarize } from "./mcp";
@@ -331,7 +333,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     script: ScriptSchema,
     title: z.string().max(200).optional(),
     mode: z.enum(["auto", "ai", "heuristic"]).optional(),
-    settings: ProductionSettingsSchema.partial().optional(),
+    settings: SettingsPatchSchema.optional(),
     save: z.boolean().optional(),
   });
   api.post(
@@ -361,7 +363,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     instructions: z.string().max(4000).optional(),
     blueprintId: z.string().optional(),
     sampleFps: z.coerce.number().min(0.1).max(10).optional(),
-    settings: ProductionSettingsSchema.partial().optional(),
+    settings: SettingsPatchSchema.optional(),
   });
   api.post(
     "/videos/analyze",
@@ -510,6 +512,53 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     }),
   );
 
+  // ---- real clips: search, look, pull, and B-roll for a script or transcript
+  api.post(
+    "/clips/search",
+    route(async (req, res) => {
+      const body = z
+        .object({
+          query: z.string().min(1).max(200),
+          sources: z.array(z.enum(CLIP_SOURCES)).optional(),
+          kind: z.enum(["video", "image"]).optional(),
+          orientation: z.enum(["landscape", "portrait", "square"]).optional(),
+          rights: z.enum(["any", "reusable"]).optional(),
+          limit: z.number().int().min(1).max(40).optional(),
+        })
+        .parse(req.body ?? {});
+      res.json(await service.withMedia(() => service.clips.find(body, config.allowLocalFiles)));
+    }),
+  );
+  const ClipBody = z.object({ clip: z.string().min(1).max(2000), startSec: z.number().nonnegative().optional(), durationSec: z.number().positive().max(600).optional() });
+  api.post(
+    "/clips/look",
+    route(async (req, res) => {
+      if (!renderLimit(req, res)) return;
+      const { clip, ...opts } = ClipBody.extend({ frames: z.number().int().min(1).max(24).optional() }).parse(req.body ?? {});
+      const r = await service.withMedia(() => service.clips.look({ ref: clip, ...opts }, config.allowLocalFiles));
+      res.type("image/jpeg").send(r.image);
+    }),
+  );
+  api.post(
+    "/clips/pull",
+    route(async (req, res) => {
+      if (!renderLimit(req, res)) return;
+      const { clip, ...opts } = ClipBody.parse(req.body ?? {});
+      const rec = await service.withMedia(() => service.clips.pull({ ref: clip, ...opts }, config.allowLocalFiles));
+      res.status(201).json({ ...rec, downloadUrl: `${baseUrl(req)}/api/v1/media/${rec.id}/file` });
+    }),
+  );
+  api.post(
+    "/broll",
+    route(async (req, res) => {
+      if (!renderLimit(req, res)) return;
+      const { waitSec, ...body } = BrollRequestSchema.extend({ waitSec: z.number().min(0).max(290).optional() }).parse(req.body ?? {});
+      const job = service.startBroll(body, { allowLocalFiles: config.allowLocalFiles });
+      const view = await service.waitRender(job.id, waitParam(waitSec));
+      res.status(view.status === "done" ? 201 : 202).json(renderView(view, baseUrl(req), config.allowLocalFiles));
+    }),
+  );
+
   api.get("/renders", (req, res) => {
     res.json({ renders: service.jobs.list(50).map((j) => renderView(j, baseUrl(req), config.allowLocalFiles)) });
   });
@@ -527,7 +576,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     overallTone: z.string().max(500).optional(),
     script: z.string().optional(),
     segments: z.array(SegmentDraftSchema).min(1).max(500),
-    settings: ProductionSettingsSchema.partial().optional(),
+    settings: SettingsPatchSchema.optional(),
   });
   api.post(
     "/blueprints",
@@ -540,7 +589,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
   api.post(
     "/blueprints/import",
     route((req, res) => {
-      const body = z.object({ blueprint: z.unknown(), settings: ProductionSettingsSchema.partial().optional() }).parse(req.body);
+      const body = z.object({ blueprint: z.unknown(), settings: SettingsPatchSchema.optional() }).parse(req.body);
       res.status(201).json(service.importBlueprint(body.blueprint, body.settings));
     }),
   );
@@ -583,7 +632,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
     "/blueprints/:id/retime",
     route((req, res) => {
       const body = z
-        .object({ settings: ProductionSettingsSchema.partial(), expectedRevision: z.number().int().positive().optional() })
+        .object({ settings: SettingsPatchSchema, expectedRevision: z.number().int().positive().optional() })
         .parse(req.body);
       res.json(service.retime(req.params.id, body.settings, body.expectedRevision));
     }),
@@ -617,7 +666,7 @@ export function createApp(service: ArchitectService, config: AppConfig) {
       const body = z
         .object({
           blueprint: z.unknown(),
-          settings: ProductionSettingsSchema.partial().optional(),
+          settings: SettingsPatchSchema.optional(),
           mediaPathPrefix: z.string().max(500).optional(),
           mediaExtension: z.string().regex(/^\.?[A-Za-z0-9]{1,8}$/).optional(),
         })
@@ -669,7 +718,7 @@ function isAnalyzeCall(body: unknown): boolean {
       m &&
       typeof m === "object" &&
       (m as { method?: string }).method === "tools/call" &&
-      (["analyze_video", "make_video", "render_video"].includes(String((m as { params?: { name?: string } }).params?.name)) ||
+      (["analyze_video", "make_video", "render_video", "look_at_clip", "pull_clip", "broll_for_script"].includes(String((m as { params?: { name?: string } }).params?.name)) ||
         ((m as { params?: { name?: string } }).params?.name === "analyze_script" &&
           (m as { params?: { arguments?: { mode?: string } } }).params?.arguments?.mode !== "heuristic")),
   );

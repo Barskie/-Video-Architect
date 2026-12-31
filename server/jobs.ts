@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { BrollResult } from "./broll";
 
 export type JobStatus = "queued" | "running" | "done" | "error";
 
@@ -20,6 +21,10 @@ export interface RenderJobResult {
   bytes: number;
   voiceover: string | null;
   generatedClips: number;
+  /** Real clips found and attached by findBroll. */
+  foundClips?: { segmentId: string; ref: string; title: string; rights: string }[];
+  /** Set by edit-kit jobs: the folder and its manifest. */
+  kit?: { dir: string; manifest: string };
   /** Who generated the B-roll, when generateBroll was on. */
   generator?: { provider: string; model: string };
   segments: { id: string; picture: string; audio: string }[];
@@ -28,7 +33,7 @@ export interface RenderJobResult {
 
 export interface RenderJob {
   id: string;
-  kind: "render" | "make";
+  kind: "render" | "make" | "kit" | "broll";
   status: JobStatus;
   stage: string;
   progress: number;
@@ -37,10 +42,12 @@ export interface RenderJob {
   createdAt: string;
   updatedAt: string;
   result?: RenderJobResult;
+  /** Result of a B-roll search (kind "broll"), which makes no video. */
+  broll?: BrollResult;
   error?: { code: string; message: string };
 }
 
-export type JobUpdate = (patch: Partial<Pick<RenderJob, "stage" | "progress" | "message" | "blueprintId">>) => void;
+export type JobUpdate = (patch: Partial<Pick<RenderJob, "stage" | "progress" | "message" | "blueprintId" | "broll">>) => void;
 
 const ID = /^rnd_[A-Za-z0-9_-]{16,40}$/;
 
@@ -92,7 +99,7 @@ export class JobQueue {
 
   start(
     kind: RenderJob["kind"],
-    run: (job: RenderJob, update: JobUpdate) => Promise<RenderJobResult>,
+    run: (job: RenderJob, update: JobUpdate) => Promise<RenderJobResult | undefined>,
     opts: { blueprintId?: string; id?: string } = {},
   ): RenderJob {
     const now = new Date().toISOString();
@@ -126,7 +133,7 @@ export class JobQueue {
         job.status = "done";
         job.stage = "done";
         job.progress = 1;
-        job.message = "Video ready";
+        job.message = job.broll ? "B-roll ready" : "Video ready";
       } catch (err) {
         const e = err as { code?: string; message?: string };
         job.status = "error";

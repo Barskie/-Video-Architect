@@ -7,6 +7,8 @@ import {
   VideoBlueprintSchema,
 } from "../src/core";
 import { APP_NAME, APP_VERSION } from "./guide";
+import { BrollRequestSchema } from "./broll";
+import { CLIP_SOURCES } from "./clips";
 import { MakeVideoSchema, RenderRequestSchema } from "./pipeline";
 
 const js = (schema: z.ZodType, io: "input" | "output" = "input") =>
@@ -44,6 +46,7 @@ export function buildOpenApi(baseUrl: string) {
         SegmentOperation: js(SegmentOperationSchema),
         VideoBlueprint: js(VideoBlueprintSchema, "output"),
         RenderRequest: js(RenderRequestSchema),
+        BrollRequest: js(BrollRequestSchema),
         MakeVideoRequest: js(MakeVideoSchema),
         RenderJob: {
           type: "object",
@@ -269,6 +272,52 @@ export function buildOpenApi(baseUrl: string) {
       "/media/{id}": {
         get: { operationId: "getMedia", summary: "Media record", parameters: [idParam], responses: { "200": { description: "OK" }, ...errorResponses } },
         delete: { operationId: "deleteMedia", summary: "Remove from the library", parameters: [idParam], responses: { "204": { description: "Deleted" }, ...errorResponses } },
+      },
+      "/clips/search": {
+        post: {
+          operationId: "findClips",
+          summary: "Search YouTube, Giphy, Pexels, Pixabay, Wikimedia Commons and NASA for real clips",
+          requestBody: {
+            required: true,
+            content: json({
+              type: "object",
+              required: ["query"],
+              properties: {
+                query: { type: "string", description: "2-4 concrete, filmable words" },
+                sources: { type: "array", items: { type: "string", enum: [...CLIP_SOURCES] } },
+                kind: { type: "string", enum: ["video", "image"] },
+                orientation: { type: "string", enum: ["landscape", "portrait", "square"] },
+                rights: { type: "string", enum: ["any", "reusable"] },
+                limit: { type: "integer", minimum: 1, maximum: 40 },
+              },
+            }),
+          },
+          responses: { "200": { description: "{clips: [{ref, title, rights, …}], skipped}" }, ...errorResponses },
+        },
+      },
+      "/clips/look": {
+        post: {
+          operationId: "lookAtClip",
+          summary: "Frames of a clip with their times, as one JPEG",
+          requestBody: { required: true, content: json({ type: "object", required: ["clip"], properties: { clip: { type: "string" }, startSec: { type: "number" }, durationSec: { type: "number" }, frames: { type: "integer", maximum: 24 } } }) },
+          responses: { "200": { description: "JPEG" }, ...errorResponses },
+        },
+      },
+      "/clips/pull": {
+        post: {
+          operationId: "pullClip",
+          summary: "Download a clip (or part of it) into the media library, with its credit",
+          requestBody: { required: true, content: json({ type: "object", required: ["clip"], properties: { clip: { type: "string", description: "ref from /clips/search, or an https link" }, startSec: { type: "number" }, durationSec: { type: "number" } } }) },
+          responses: { "201": { description: "Media record with med_ id, credit and downloadUrl" }, ...errorResponses },
+        },
+      },
+      "/broll": {
+        post: {
+          operationId: "brollForScript",
+          summary: "B-roll for a script or a timed transcript (background job; poll /renders/{id})",
+          requestBody: { required: true, content: json({ allOf: [ref("BrollRequest"), { type: "object", properties: { waitSec: { type: "number" } } }] }) },
+          responses: { "201": { description: "Finished", content: json(ref("RenderJob")) }, "202": { description: "Started", content: json(ref("RenderJob")) }, ...errorResponses },
+        },
       },
       "/uploads": {
         post: {

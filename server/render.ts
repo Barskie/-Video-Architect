@@ -36,6 +36,8 @@ export interface RenderOptions {
   musicVolume?: number;
   /** Turns a segment's media ref into a local file. */
   resolveMedia?: (ref: string) => Promise<string>;
+  /** Seconds to skip into a shot's media, per segment id. */
+  mediaStart?: Map<string, number>;
   fontFile?: string;
   workDir?: string;
   keepWorkDir?: boolean;
@@ -193,6 +195,15 @@ function textFilter(items: TextItem[], engine: TextEngine, prefix: string, workD
   return `ass=${file}:fontsdir=fonts`;
 }
 
+/** Fills the frame with a clip, or a still with a slow push-in (Ken Burns). */
+export function pictureFilter(isImage: boolean, W: number, H: number, fpsExpr: string, frames: number): string {
+  if (!isImage) return `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fpsExpr},format=yuv420p`;
+  return (
+    `scale=${W * 2}:${H * 2}:force_original_aspect_ratio=increase,crop=${W * 2}:${H * 2},` +
+    `zoompan=z='min(zoom+0.0011,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${W}x${H}:fps=${fpsExpr},setsar=1,format=yuv420p`
+  );
+}
+
 export async function renderBlueprint(bp: VideoBlueprint, opts: RenderOptions): Promise<RenderResult> {
   const ff = findFfmpeg();
   if (!ff) throw new FfmpegError(FFMPEG_MISSING);
@@ -294,7 +305,8 @@ export async function renderBlueprint(bp: VideoBlueprint, opts: RenderOptions): 
           inputs.push("-i", mediaPath);
           picture = picture === "media" ? "image" : picture;
         } else {
-          inputs.push("-stream_loop", "-1", "-t", inputLen, "-i", mediaPath);
+          const from = opts.mediaStart?.get(seg.id) ?? 0;
+          inputs.push("-stream_loop", "-1", ...(from > 0 ? ["-ss", String(from)] : []), "-t", inputLen, "-i", mediaPath);
         }
         vIn = n++;
         pictureFile = mediaPath;
@@ -338,13 +350,8 @@ export async function renderBlueprint(bp: VideoBlueprint, opts: RenderOptions): 
     let v: string;
     if (picture === "card") {
       v = `[${vIn}:v]format=yuv420p,setsar=1`;
-    } else if (isImage) {
-      // Slow push-in on stills (Ken Burns).
-      v =
-        `[${vIn}:v]scale=${W * 2}:${H * 2}:force_original_aspect_ratio=increase,crop=${W * 2}:${H * 2},` +
-        `zoompan=z='min(zoom+0.0011,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${W}x${H}:fps=${fpsExpr},setsar=1,format=yuv420p`;
     } else {
-      v = `[${vIn}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fpsExpr},format=yuv420p`;
+      v = `[${vIn}:v]${pictureFilter(isImage, W, H, fpsExpr, frames)}`;
     }
 
     if (textOn) {

@@ -11,6 +11,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { FileState, Type, createPartFromUri, type GoogleGenAI, type Part } from "@google/genai";
 import { z } from "zod";
+import { usingProxy } from "./proxy";
 import {
   VideoBreakdownSchema,
   VideoReviewSchema,
@@ -140,7 +141,15 @@ export function isPrivateAddress(ip: string): boolean {
 export async function assertPublicHost(url: string): Promise<void> {
   const { hostname } = new URL(url);
   const host = hostname.replace(/^\[|\]$/g, "");
-  const addresses = net.isIP(host) ? [host] : (await dns.lookup(host, { all: true })).map((a) => a.address);
+  let addresses: string[];
+  try {
+    addresses = net.isIP(host) ? [host] : (await dns.lookup(host, { all: true })).map((a) => a.address);
+  } catch (err) {
+    // Behind a proxy there may be no DNS here: the proxy resolves public names, and it decides what is reachable.
+    // Names that only mean something on the local network are still refused.
+    if (usingProxy() && host.includes(".") && !/(^|\.)(localhost|local|internal|intranet|lan|home|corp|arpa)$/i.test(host)) return;
+    throw new VideoInputError(`Could not find ${hostname} (${(err as { code?: string }).code ?? "lookup failed"}).`);
+  }
   if (addresses.length === 0 || addresses.some(isPrivateAddress)) {
     throw new VideoInputError(`Refusing to fetch ${hostname}: it resolves to a private or reserved address.`);
   }
@@ -152,7 +161,7 @@ export async function downloadVideo(url: string, maxBytes = DEFAULT_MAX_VIDEO_BY
   for (let hop = 0; hop < 4; hop++) {
     if (new URL(current).protocol !== "https:") throw new VideoInputError("Redirected to a non-https URL.");
     await assertPublicHost(current);
-    const res = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(5 * 60_000) });
+    const res = await fetch(current, { redirect: "manual", headers: { "User-Agent": "clip-finder/1.0" }, signal: AbortSignal.timeout(5 * 60_000) });
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
       current = new URL(res.headers.get("location")!, current).toString();
       continue;
