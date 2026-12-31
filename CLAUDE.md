@@ -16,5 +16,7 @@
   user's files and share `video.downloadUrl`.
 - More image/video models: `broll_jobs` → generate with the Higgsfield / OpenArt / fal MCP tools if connected → `attach_media`
   the result URLs. Or `render_video` with `generateBroll` + `brollProvider`. Both spend the user's credits, so ask first.
-- Claude can't watch video itself. Hand footage to Gemini with `analyze_video` / `npm run va -- video`, then
+- B-roll: `find_clips` → `look_at_clip` (you can see the frames) → `pull_clip`. For a script or SRT, `broll_for_script`
+  with `moments` you chose. To edit in a folder: `make_edit_kit`, change `edit.json`, `render_edit_kit`.
+- Claude can't watch video itself, but `look_at_clip` shows timed frames of any clip or render. Hand footage to Gemini with `analyze_video` / `npm run va -- video`, then
   reason over the structured result.

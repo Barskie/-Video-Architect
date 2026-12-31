@@ -4,7 +4,11 @@
 
 # Video Architect
 
-**Script or raw footage in, finished MP4 out.** Video Architect plans tight 2–4 s shots with a 3–5 s hook, lets
+**A B-roll finder and video editor for your AI agent.** Give Claude Code, Codex or Grok Bot a script, a transcript or
+just an idea for a shot, and it finds real clips on YouTube, Giphy, Pexels, Pixabay, Wikimedia and NASA, looks at the
+frames, and pulls the exact seconds you need into your project. It fits into an editing workflow you already have.
+
+**It also makes the whole video.** Script or raw footage in, finished MP4 out: Video Architect plans tight 2–4 s shots with a 3–5 s hook, lets
 **Gemini watch your footage** to cut a rough edit, voices the narration, drops in your B-roll (or generates it with
 Veo), burns in captions and renders the video with ffmpeg. It also exports timelines for Premiere, Resolve,
 Final Cut and OpenTimelineIO if you want to finish the edit by hand.
@@ -24,6 +28,10 @@ raw footage ─────┘   (3-5s hook)                (Gemini TTS   (Veo, 
 
 Once an agent can reach this repo (setup below), plain requests work:
 
+> *"Find B-roll for this transcript and save the clips in ./broll with the times they go in."*
+>
+> *"Find me a shocked reaction GIF and three shots of a crowded subway."*
+>
 > *"Use github.com/Barskie/-Video-Architect to turn `script.txt` into a 9:16 TikTok and give me the MP4."*
 >
 > *"Cut `~/Movies/raw-interview.mov` down to a 45-second short with captions."*
@@ -41,6 +49,45 @@ npx -y github:Barskie/-Video-Architect make raw-interview.mov -o cut.mp4 --instr
 
 Or one MCP call: `make_video {script | video}` → `video.path` / `video.downloadUrl`.
 
+## Find B-roll
+
+Works by itself: no script, plan or render required.
+
+| Ask for | Tool | Command line |
+|---|---|---|
+| Clips for one idea | `find_clips` | `clips find "crowded subway platform"` |
+| See what's in a clip (frames with their times) | `look_at_clip` | `clips look youtube:ID -o frames.jpg` |
+| Just the seconds you want | `pull_clip` | `clips pull youtube:ID --start 42 --duration 4 -o ./broll` |
+| Clips for a whole script or transcript | `broll_for_script` | `broll transcript.srt -o ./broll` |
+| Fill every empty shot, then render | `findBroll: true` | `make script.txt -o video.mp4 --find-broll` |
+
+Transcripts can be SRT, VTT or `[00:12] text` lines. Their times are kept: the folder gets the clips, `broll.json` (when
+each one goes in) and `credits.md`, ready to lay over a video that's already cut. `pull_clip` also takes any https link,
+including Vimeo, TikTok, X and archive.org pages.
+
+| Source | Good for | Needs |
+|---|---|---|
+| Wikimedia Commons, NASA | places, history, science, space | nothing |
+| Pexels, Pixabay | clean stock footage | free keys: `PEXELS_API_KEY`, `PIXABAY_API_KEY` |
+| Giphy | memes, reactions | free key: `GIPHY_API_KEY` |
+| YouTube and other sites | real events, people, movie and viral moments | [yt-dlp](https://github.com/yt-dlp/yt-dlp): run `install-ytdlp` once |
+
+**Whose clip is it?** Every result is marked `free` (use it), `credit` (Creative Commons: name the author) or `check`
+(someone else owns it, like most YouTube and Giphy clips). Downloading from YouTube can break its terms of service, and
+using someone's clip needs permission or a legal exception such as fair use. That's your call; `credits.md` lists them.
+Automatic filling only uses `free` and `credit` clips unless you ask for any. YouTube often blocks cloud servers, so
+pull from it on your own computer.
+
+## Edit kit: a folder your AI edits in
+
+```bash
+npx -y github:Barskie/-Video-Architect kit script.txt -o ./edits/my-video --platform tiktok --find-broll
+npx -y github:Barskie/-Video-Architect render-kit ./edits/my-video -o final.mp4      # after changing edit.json
+```
+(MCP: `make_edit_kit`, `render_edit_kit`.) The folder has one ready clip per shot, the originals, narration audio,
+captions, credits, `preview.mp4` and `edit.json`, a timeline any agent can read and change. Use it with this app, ffmpeg,
+Remotion, HyperFrames or your own tools.
+
 ## What you need
 
 | | Needed for | Without it |
@@ -50,6 +97,7 @@ Or one MCP call: `make_video {script | video}` → `video.path` / `video.downloa
 | **An AI to plan the shots** | a good shot plan | offline planning. **No key needed when Claude, Codex or Grok Bot is the one using it**: the agent plans the shots itself (`create_blueprint_from_segments`) |
 | `GEMINI_API_KEY` *(optional)* | **watching video** (cutting footage, reviewing edits), AI voiceover, Veo B-roll | captions, title cards, and the computer's own voice (macOS `say`, Windows SAPI, Linux `espeak-ng`) |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` *(optional)* | the server plans scripts itself (Claude, GPT, or any OpenRouter model) | the agent or Gemini plans instead |
+| `PEXELS_API_KEY`, `PIXABAY_API_KEY`, `GIPHY_API_KEY` *(free)* | stock clips and memes for B-roll | Wikimedia and NASA clips |
 | `FAL_KEY`, `HF_API_KEY_ID` + `HF_API_KEY_SECRET` *(optional)* | more image/video models for B-roll, see [More models](#more-image-and-video-models) | — |
 
 **Save keys** with `npx -y github:Barskie/-Video-Architect setup`. It asks for each one with hidden typing and saves
@@ -79,7 +127,7 @@ attachments are local files, and the finished MP4 comes back in the conversation
 
 > Set up Video Architect: run `npx -y github:Barskie/-Video-Architect doctor` in your terminal, add an MCP server by
 > command named `video-architect` (command `npx`, arguments `-y github:Barskie/-Video-Architect mcp`), ask me for
-> `GEMINI_API_KEY` with the secure secret card, and save
+> the free `PEXELS_API_KEY`, `PIXABAY_API_KEY` and `GIPHY_API_KEY` (and `GEMINI_API_KEY`) with the secure secret card, and save
 > https://github.com/Barskie/-Video-Architect/blob/main/plugins/video-architect/skills/video-architect/SKILL.md
 > as a skill called "Video Architect".
 
@@ -125,7 +173,14 @@ codex plugin marketplace add Barskie/-Video-Architect
 ```
 Or only the tools: `codex mcp add video-architect -- npx -y github:Barskie/-Video-Architect mcp`. In a clone of this
 repo, Codex also reads `AGENTS.md`. Save keys with `npx -y github:Barskie/-Video-Architect setup` in a terminal; Codex
-doesn't pass your shell's API keys to MCP servers, so the keys file is the way to give it any.
+doesn't pass your shell's API keys to MCP servers, so the keys file is the way to give it any. Codex gives servers little
+time by default; run `doctor` once first (it installs everything), and if pulls get cut off, raise the limits in
+`~/.codex/config.toml`:
+```toml
+[mcp_servers.video-architect]
+startup_timeout_sec = 120
+tool_timeout_sec = 300
+```
 
 ### Claude Desktop, Cursor and other MCP apps on your computer
 The local (stdio) server reads files on your computer and renders there, so nothing needs uploading:
@@ -278,6 +333,9 @@ npm run va -- media add ~/music/bed.mp3                           # register med
 
 | Tool | Purpose |
 |---|---|
+| `find_clips` / `look_at_clip` / `pull_clip` | **Find real clips**, see their frames, download just the part you want |
+| `broll_for_script` | B-roll for a script or timed transcript: options per moment, or a folder of clips |
+| `make_edit_kit` / `render_edit_kit` | Folder of clips, voice, captions and `edit.json` to edit in / new MP4 from it (local only) |
 | `make_video` | **Script or footage → finished MP4** in one call |
 | `render_video` / `get_render` | Render a blueprint (background job; `waitSec` blocks) / check on it |
 | `add_media` / `list_media` | Add footage, B-roll, images, music (`filePath` locally, `url`, or `base64`) |
@@ -318,6 +376,7 @@ curl -X POST 'localhost:3000/api/v1/media?name=raw.mov' -H 'content-type: video/
 - Upload links (`/upload/<id>`) are unguessable, expire (24 h by default, 7 days at most), take at most 50 files, and only add files; nobody can read the library through them.
 - Provider keys (fal, Higgsfield, OpenRouter) stay on the server. Generations spend credits, so cap them with `maxGeneratedClips`.
 - Rate limits apply to all calls, and more tightly to AI, video and render calls.
+- Web pages are pulled with yt-dlp. A shared server only does that for YouTube and ignores yt-dlp config on the machine; private addresses are refused.
 - URLs must be https; private/internal addresses are refused on every redirect; downloads and uploads are size-capped (`MAX_VIDEO_MB`, `MAX_UPLOAD_MB`).
 - Without `API_TOKEN` the server is for your own computer: it only answers at `localhost` or an IP address (or `APP_URL`'s host) and refuses requests from other websites, so a page in your browser can't drive it. Set `API_TOKEN` to put it on a domain.
 - Uploaded files that aren't plain video, audio or images (SVG, HTML…) are served as downloads, never run in the browser.

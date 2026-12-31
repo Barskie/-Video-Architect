@@ -17,6 +17,18 @@ import { VideoInputError, downloadVideo } from "./video";
 
 export type MediaKind = "video" | "image" | "audio" | "other";
 
+/** Where a pulled clip came from and on what terms. */
+export interface MediaCredit {
+  title: string;
+  author: string | null;
+  source: string;
+  page: string;
+  license: string;
+  licenseUrl?: string;
+  /** free = use freely; credit = reuse allowed with credit; check = someone else's work, the user decides. */
+  rights: "free" | "credit" | "check";
+}
+
 export interface MediaRecord {
   id: string;
   name: string;
@@ -26,9 +38,13 @@ export interface MediaRecord {
   durationSec: number | null;
   width: number | null;
   height: number | null;
-  origin: "upload" | "file" | "url" | "generated";
+  origin: "upload" | "file" | "url" | "generated" | "clip";
   /** Where it came from (URL, or prompt for generated clips). */
   sourceUrl?: string;
+  /** Pulled clips: attribution. */
+  credit?: MediaCredit;
+  /** Pulled clips: which ref and section this is, so the same pull isn't repeated. */
+  sourceKey?: string;
   createdAt: string;
 }
 
@@ -133,7 +149,7 @@ export class MediaStore {
     return { kind, mimeType, durationSec: durationSec === null ? null : Math.round(durationSec * 1000) / 1000, width, height };
   }
 
-  private async register(file: string, name: string, origin: MediaRecord["origin"], extra: { mimeType?: string; sourceUrl?: string; id?: string } = {}) {
+  private async register(file: string, name: string, origin: MediaRecord["origin"], extra: { mimeType?: string; sourceUrl?: string; id?: string; credit?: MediaCredit; sourceKey?: string } = {}) {
     const info = await this.describe(file, name, extra.mimeType);
     const rec: StoredRecord = {
       id: extra.id ?? this.newId(),
@@ -142,6 +158,8 @@ export class MediaStore {
       bytes: fs.statSync(file).size,
       origin,
       sourceUrl: extra.sourceUrl,
+      ...(extra.credit ? { credit: extra.credit } : {}),
+      ...(extra.sourceKey ? { sourceKey: extra.sourceKey } : {}),
       createdAt: new Date().toISOString(),
       path: file,
     };
@@ -204,7 +222,7 @@ export class MediaStore {
   }
 
   /** Moves a file this app produced (e.g. a generated clip) into the library. */
-  async importFile(file: string, name: string, origin: MediaRecord["origin"], sourceUrl?: string) {
+  async importFile(file: string, name: string, origin: MediaRecord["origin"], sourceUrl?: string, extra: { credit?: MediaCredit; sourceKey?: string } = {}) {
     const id = this.newId();
     const target = this.targetPath(id, safeName(name));
     try {
@@ -215,7 +233,7 @@ export class MediaStore {
       fs.copyFileSync(file, target);
       fs.rmSync(file, { force: true });
     }
-    return this.register(target, safeName(name), origin, { id, sourceUrl });
+    return this.register(target, safeName(name), origin, { id, sourceUrl, ...extra });
   }
 
   /** Downloads an https URL into the library (or returns the cached copy). */
@@ -240,6 +258,17 @@ export class MediaStore {
   /** Absolute path of a library item (for streaming it back). */
   filePath(id: string): string | undefined {
     return this.records.get(id)?.path;
+  }
+
+  /** Copies an item out of the library as <dir>/<name>.<ext>; returns the new path. */
+  copyTo(id: string, dir: string, name: string): string {
+    const r = this.records.get(id);
+    if (!r) throw new MediaError(`Media ${id} not found.`, "NOT_FOUND");
+    const abs = path.resolve(dir);
+    fs.mkdirSync(abs, { recursive: true });
+    const target = path.join(abs, safeName(name) + path.extname(r.path));
+    fs.copyFileSync(r.path, target);
+    return target;
   }
 
   list(kind?: MediaKind): MediaRecord[] {

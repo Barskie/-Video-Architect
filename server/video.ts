@@ -152,7 +152,7 @@ export async function downloadVideo(url: string, maxBytes = DEFAULT_MAX_VIDEO_BY
   for (let hop = 0; hop < 4; hop++) {
     if (new URL(current).protocol !== "https:") throw new VideoInputError("Redirected to a non-https URL.");
     await assertPublicHost(current);
-    const res = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(5 * 60_000) });
+    const res = await fetch(current, { redirect: "manual", headers: { "User-Agent": "clip-finder/1.0" }, signal: AbortSignal.timeout(5 * 60_000) });
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
       current = new URL(res.headers.get("location")!, current).toString();
       continue;

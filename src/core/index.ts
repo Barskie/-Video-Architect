@@ -5,4 +5,5 @@ export * from "./heuristic";
 export * from "./prompt";
 export * from "./searchLinks";
 export * from "./text";
+export * from "./transcript";
 export * from "./exporters";

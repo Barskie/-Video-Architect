@@ -1,7 +1,7 @@
 import { EXPORT_FORMATS, EXPORT_FORMAT_INFO } from "../src/core";
 
 export const APP_NAME = "Video Architect";
-export const APP_VERSION = "2.4.0";
+export const APP_VERSION = "2.5.0";
 
 /** Agent-facing workflow guide; served as llms.txt and as an MCP resource. */
 export function agentGuide(baseUrl: string): string {
@@ -13,6 +13,14 @@ export function agentGuide(baseUrl: string): string {
 - MCP: \`make_video\` with \`script\` (narration) or \`video\` (raw footage) → returns a render job; when \`status\` is \`done\`, \`video.downloadUrl\` (and \`video.path\` on a local server) is the MP4. Poll \`get_render\` with \`waitSec\`.
 - REST: \`POST ${baseUrl}/api/v1/videos/make\` {"script":"…","waitSec":120}
 - CLI: \`npx -y github:Barskie/-Video-Architect make script.txt -o video.mp4\` (or \`make footage.mp4\`)
+
+## Just need B-roll? (no plan or render; fits next to an edit you already have)
+- \`find_clips\` {query} searches YouTube, Giphy, Pexels, Pixabay, Wikimedia and NASA → \`look_at_clip\` shows frames with their times → \`pull_clip\` downloads just the seconds you want (also from any https link).
+- \`broll_for_script\` takes a script or a timed transcript (SRT, VTT, [00:12] lines). Best: choose the moments and search words yourself and pass \`moments\`.
+- \`findBroll: true\` on render_video / make_video fills every empty shot with free-to-use clips.
+- rights: free = use it, credit = name the author, check = someone else owns it (tell the user before they publish).
+- On your own computer: \`make_edit_kit\` writes a folder (clips, voice, captions, credits, edit.json); change edit.json and call \`render_edit_kit\`.
+- REST: POST ${baseUrl}/api/v1/clips/search, /clips/look (JPEG), /clips/pull, /broll. CLI: \`clips find|look|pull\`, \`broll\`, \`kit\`, \`render-kit\`.
 
 ## Access
 - MCP (Streamable HTTP): ${baseUrl}/mcp
@@ -53,6 +61,7 @@ export function agentGuide(baseUrl: string): string {
 
 ## Requirements
 - No key is required: an AI agent can plan the shots itself (\`create_blueprint_from_segments\`). Keys are saved by the user with \`npx -y github:Barskie/-Video-Architect setup\` (hidden input, ~/.video-architect/.env).
+- PEXELS_API_KEY, PIXABAY_API_KEY, GIPHY_API_KEY (all free): more clip sources. YouTube and other sites need yt-dlp (\`install-ytdlp\`).
 - GEMINI_API_KEY: video watching, Gemini voiceover, Veo B-roll, planning. ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY: server-side planning. FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET: more image/video models.
 - Without a Gemini key: offline planning, your own segments, rendering with captions (+ the computer's voice if it has one).
 - ffmpeg: rendering (\`doctor\` CLI command checks the install).

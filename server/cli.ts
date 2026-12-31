@@ -14,21 +14,24 @@ import { parseArgs } from "node:util";
 import {
   EXPORT_FORMATS,
   ExportFormatSchema,
-  ProductionSettingsSchema,
+  ProductionSettingsSchema, SettingsPatchSchema,
   SegmentOperationSchema,
   VideoTaskSchema,
   type ProductionSettingsInput,
 } from "../src/core";
+import { CLIP_SOURCES, type ClipSource, type Orientation } from "./clips";
 import { createService, dataHome } from "./context";
 import { findFfmpeg } from "./ffmpeg";
 import { KEY_INFO, KEY_NAMES, keysFile, readHidden, savedKeyNames, writeKeys } from "./keys";
-import { MEDIA_EXTENSIONS, kindFromName } from "./media";
+import { renderKit } from "./kit";
+import { MEDIA_EXTENSIONS, isMediaId, kindFromName } from "./media";
 import type { RenderRequest } from "./pipeline";
 import { findFont } from "./render";
 import { processInbox } from "./inbox";
 import { summarize } from "./mcp";
 import { breakdownToMarkdown, reviewToMarkdown, writeBlueprintBundle } from "./reports";
 import { parseVideoInput } from "./video";
+import { YTDLP_MISSING, findYtDlp, installYtDlp } from "./ytdlp";
 
 const HELP = `Video Architect CLI
 
@@ -43,6 +46,23 @@ One step: get a video back
   make <script.txt|footage.mp4|https-url|->  Plan + voice + render an MP4
       -o video.mp4  --script "inline text"  --instructions "..." (footage)
       plus any render and settings flags below
+
+Find B-roll (real clips; works on its own or next to an edit you already have)
+  broll <script.txt|transcript.srt|->  Clip options for every moment of a script or transcript
+      -o folder                   Download the best clip for each, plus broll.json (times) and credits.md
+      --options 3  --max-moments 30
+  clips find "<words>"            Search YouTube, Giphy, Pexels, Pixabay, Wikimedia, NASA
+      --kind video|image  --orientation portrait|landscape|square  --limit 12
+  clips look <ref|link|file> [-o sheet.jpg]   Frames with their times, as one picture
+  clips pull <ref|link>... [-o folder]        Download clips (web videos: 15s unless --duration)
+      --start 12.5  --duration 4   (look and pull)
+  --sources youtube,giphy,...  --rights any|reusable   (broll and clips find)
+  install-ytdlp                   Installs yt-dlp, needed for YouTube and other web videos
+
+Edit kit (a folder an AI editor can work in)
+  kit <blueprintId|script.txt> -o folder   Clips, voice, captions, credits, edit.json, preview.mp4
+      plus the render flags below
+  render-kit <folder> [-o final.mp4]       New MP4 from the folder's edit.json
 
 Planning
   analyze <script.txt|->          Plan a script (Gemini if GEMINI_API_KEY set, else heuristic)
@@ -72,6 +92,8 @@ Output
       --broll-dir dir        Folder of <segmentId>.mp4/.png clips (e.g. generated B-roll)
       --voiceover auto|gemini|system|none  --voice Kore  --voice-style "energetic"
       --no-fit (keep timing instead of fitting shots to the voice)
+      --find-broll                Fill empty shots with real clips found online (free)
+          --sources pexels,wikimedia,...  --rights reusable|any (default reusable)
       --generate-broll [--max-clips 8]  Generate B-roll for empty shots (paid; needs a provider key)
           --broll-provider auto|veo|fal|higgsfield|openrouter  --broll-model <id>  --broll-kind video|image
       --music track.mp3 [--music-volume 0.12]  --no-captions  --no-titles
@@ -145,6 +167,17 @@ async function main() {
       "no-titles": { type: "boolean" },
       quality: { type: "string" },
       "generate-broll": { type: "boolean" },
+      "find-broll": { type: "boolean" },
+      sources: { type: "string" },
+      rights: { type: "string" },
+      kind: { type: "string" },
+      orientation: { type: "string" },
+      limit: { type: "string" },
+      start: { type: "string" },
+      duration: { type: "string" },
+      frames: { type: "string" },
+      options: { type: "string" },
+      "max-moments": { type: "string" },
       "max-clips": { type: "string" },
       "broll-provider": { type: "string" },
       "broll-model": { type: "string" },
@@ -165,7 +198,7 @@ async function main() {
   }
 
   const num = (v?: string) => (v === undefined ? undefined : Number(v));
-  const settings: ProductionSettingsInput = ProductionSettingsSchema.partial().parse(
+  const settings: ProductionSettingsInput = SettingsPatchSchema.parse(
     Object.fromEntries(
       Object.entries({
         ...(f.settings ? JSON.parse(f.settings) : {}),
@@ -184,6 +217,16 @@ async function main() {
   );
 
   if (command === "setup") return setupKeys(args[0], Boolean(f.stdin));
+
+  if (command === "install-ytdlp") {
+    const r = await installYtDlp();
+    return out({ installed: r.path, version: findYtDlp()?.version ?? null, sha256: r.sha256 });
+  }
+  const clipSources = f.sources?.split(",").map((s) => s.trim()).filter(Boolean) as ClipSource[] | undefined;
+  const badSource = clipSources?.find((s) => !CLIP_SOURCES.includes(s));
+  if (badSource) throw new Error(`Unknown source "${badSource}". Sources: ${CLIP_SOURCES.join(", ")}`);
+  if (f.rights && f.rights !== "any" && f.rights !== "reusable") throw new Error("--rights is any or reusable");
+  const rights = f.rights as "any" | "reusable" | undefined;
 
   // Long-running servers.
   if (command === "mcp") {
@@ -205,6 +248,9 @@ async function main() {
     captions: !f["no-captions"],
     titles: !f["no-titles"],
     quality: (f.quality as RenderRequest["quality"]) ?? "standard",
+    findBroll: Boolean(f["find-broll"]),
+    clipSources,
+    clipRights: rights,
     generateBroll: Boolean(f["generate-broll"]),
     maxGeneratedClips: num(f["max-clips"]),
     brollProvider: f["broll-provider"] as RenderRequest["brollProvider"],
@@ -247,6 +293,62 @@ async function main() {
       return out({ video: result.path, ...result });
     }
 
+    case "broll": {
+      const src = args[0];
+      if (!src) throw new Error("Usage: broll <script.txt|transcript.srt|-> [-o folder]");
+      return out(
+        await service.brollNow(
+          { text: readInput(src), title: f.title, settings, mode: f.output ? "pull" : "options", outputDir: f.output, sources: clipSources, rights, optionsPerMoment: num(f.options), maxMoments: num(f["max-moments"]) },
+          progress,
+        ),
+      );
+    }
+
+    case "clips": {
+      const [sub, ...refs] = args;
+      if (sub === "find" && refs.length) {
+        return out(
+          await service.withMedia(() =>
+            service.clips.find({ query: refs.join(" "), sources: clipSources, rights, kind: f.kind as "video" | "image", orientation: f.orientation as Orientation, limit: num(f.limit) }, true),
+          ),
+        );
+      }
+      if (sub === "look" && refs[0]) {
+        const local = !isMediaId(refs[0]) && !/^[a-z]{2,}:/i.test(refs[0]) ? path.resolve(refs[0]) : undefined;
+        if (local && !fs.existsSync(local)) throw Object.assign(new Error(`File not found: ${refs[0]}`), { code: "NOT_FOUND" });
+        const { image, ...info } = await service.withMedia(() => service.clips.look({ ref: refs[0], startSec: num(f.start), durationSec: num(f.duration), frames: num(f.frames) }, true, local));
+        const file = path.resolve(f.output ?? "clip-frames.jpg");
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, image);
+        return out({ image: file, ...info });
+      }
+      if (sub === "pull" && refs.length) {
+        const clips = [];
+        for (const ref of refs) {
+          progress(`Pulling ${ref}`);
+          const rec = await service.withMedia(() => service.clips.pull({ ref, startSec: num(f.start), durationSec: num(f.duration) }, true));
+          const file = f.output ? service.media.copyTo(rec.id, f.output, path.parse(rec.name).name) : service.media.filePath(rec.id);
+          clips.push({ clip: ref, mediaId: rec.id, file, durationSec: rec.durationSec, width: rec.width, height: rec.height, credit: rec.credit });
+        }
+        return out({ clips });
+      }
+      throw new Error('Usage: clips find "<words>" | clips look <ref|link|file> | clips pull <ref|link>...');
+    }
+
+    case "kit": {
+      const src = args[0];
+      if (!src) throw new Error("Usage: kit <blueprintId|script.txt> -o folder");
+      const id = src.startsWith("bp_") ? src : (await service.analyzeScript({ script: readInput(src), title: f.title, settings })).id;
+      const { brollDir, ...req } = renderReq;
+      return out(await service.kitNow(id, { ...req, ...(brollDir ? { brollDir } : {}), outputDir: f.output }, progress));
+    }
+
+    case "render-kit": {
+      if (!args[0]) throw new Error("Usage: render-kit <folder> [-o final.mp4]");
+      const r = await renderKit(args[0], { outputPath: f.output, quality: renderReq.quality, onProgress: progress });
+      return out({ video: r.path, durationSec: r.durationSec, width: r.width, height: r.height, bytes: r.bytes, warnings: r.warnings });
+    }
+
     case "media": {
       const [sub, target] = args;
       if (sub === "list") return out({ media: service.media.list() });
@@ -285,11 +387,15 @@ async function main() {
         planner: caps.aiPlanner,
         gemini: caps.videoUnderstanding ? { video: caps.videoUnderstanding.model, tts: service.planner.ttsModel, veo: service.planner.veoModel } : null,
         voiceover: caps.rendering?.voiceover ?? null,
+        clipSources: caps.clipSources,
+        ytdlp: findYtDlp(),
         brollGenerators: caps.generators,
         hints: [
           ff ? null : "Install ffmpeg (macOS: brew install ffmpeg · Ubuntu: sudo apt install ffmpeg · Windows: winget install ffmpeg) or set FFMPEG_PATH.",
           caps.videoUnderstanding ? null : "Run `npx -y github:Barskie/-Video-Architect setup` to save GEMINI_API_KEY: it turns on video watching, AI voiceover, AI planning and Veo B-roll.",
           caps.aiPlanner ? null : "No AI planner key: an AI agent can still plan the shots itself (create_blueprint_from_segments / from-segments). `setup` saves ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY for server-side planning.",
+          findYtDlp() ? null : YTDLP_MISSING,
+          caps.clipSources.some((s) => s.ready && ["pexels", "pixabay"].includes(s.source)) ? null : "For good stock clips, save a free PEXELS_API_KEY and/or PIXABAY_API_KEY with `setup`. GIPHY_API_KEY (free) adds memes and reactions. Wikimedia and NASA work without a key.",
           caps.generators.length ? null : "Optional: FAL_KEY, HF_API_KEY_ID/HF_API_KEY_SECRET or OPENROUTER_API_KEY add more image/video models for generated B-roll.",
           caps.rendering?.voiceover ? null : "No voice available: set GEMINI_API_KEY, or install espeak-ng (Linux) for an offline voice.",
         ].filter(Boolean),

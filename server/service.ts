@@ -1,6 +1,5 @@
 import {
   BlueprintDraftSchema,
-  ProductionSettingsSchema,
   VideoBlueprintSchema,
   applySegmentOperation,
   buildBlueprint,
@@ -23,17 +22,21 @@ import {
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { brollPipeline, type BrollRequest, type BrollResult } from "./broll";
+import { ClipError, ClipFinder } from "./clips";
 import { findFfmpeg } from "./ffmpeg";
 import { LlmError, type Planner } from "./gemini";
 import { configuredGenerators, type MediaGenerator } from "./generators";
 import { JobQueue, type RenderJob } from "./jobs";
 import { MediaError, MediaStore } from "./media";
-import { makeVideoPipeline, renderPipeline, type MakeVideoRequest, type RenderRequest } from "./pipeline";
+import { kitPipeline, makeVideoPipeline, renderPipeline, type MakeVideoRequest, type RenderRequest } from "./pipeline";
+import { renderKit } from "./kit";
 import { findFont } from "./render";
 import { BlueprintStore } from "./store";
 import { UploadLinks } from "./uploads";
 import { VideoInputError, describeSource, isYouTubeUrl, type PlanEditResult, type VideoInput } from "./video";
 import { systemVoiceEngine } from "./voice";
+import { YtDlpError } from "./ytdlp";
 
 export type VideoSource = VideoInput | { kind: "media"; id: string };
 
@@ -59,18 +62,21 @@ export class ArchitectService {
   readonly media: MediaStore;
   readonly jobs: JobQueue;
   readonly uploads: UploadLinks;
+  /** Finds and pulls real clips (YouTube, Giphy, stock, Wikimedia, NASA, any link). */
+  readonly clips: ClipFinder;
   private readonly generatorOverride?: MediaGenerator[];
 
   constructor(
     readonly store: BlueprintStore,
     readonly planner: Planner,
-    opts: { media?: MediaStore; jobs?: JobQueue; uploads?: UploadLinks; generators?: MediaGenerator[] } = {},
+    opts: { media?: MediaStore; jobs?: JobQueue; uploads?: UploadLinks; generators?: MediaGenerator[]; clips?: ClipFinder } = {},
   ) {
     this.generatorOverride = opts.generators;
     const tmp = opts.media && opts.jobs ? "" : fs.mkdtempSync(path.join(os.tmpdir(), "video-architect-"));
     this.media = opts.media ?? new MediaStore(path.join(tmp, "media"));
     this.jobs = opts.jobs ?? new JobQueue(path.join(tmp, "renders"));
     this.uploads = opts.uploads ?? new UploadLinks(this.media.dir);
+    this.clips = opts.clips ?? new ClipFinder(this.media);
   }
 
   /** B-roll generators this server has keys for (Veo, fal.ai, Higgsfield, OpenRouter). */
@@ -100,6 +106,7 @@ export class ArchitectService {
           }
         : null,
       generators: gens,
+      clipSources: this.clips.status(),
       notes: [
         gemini
           ? undefined
@@ -137,6 +144,50 @@ export class ArchitectService {
     );
   }
 
+  /** Starts a background job that writes an edit kit folder. */
+  startKit(blueprintId: string, req: RenderRequest & { outputDir?: string }, opts: { allowLocalFiles: boolean }): RenderJob {
+    this.get(blueprintId);
+    return this.jobs.start("kit", (_job, update) => kitPipeline(this, blueprintId, req, { allowLocalFiles: opts.allowLocalFiles, update }), { blueprintId });
+  }
+
+  kitNow(blueprintId: string, req: RenderRequest & { outputDir?: string }, onProgress?: (m: string) => void) {
+    return kitPipeline(this, blueprintId, req, { allowLocalFiles: true, update: (p) => p.message && onProgress?.(p.message) });
+  }
+
+  /** Re-renders an edit kit from its edit.json, as a background job. */
+  startKitRender(dir: string, opts: { outputPath?: string; quality?: "draft" | "standard" | "high" }): RenderJob {
+    const id = this.jobs.newId();
+    return this.jobs.start("kit", async (_job, update) => {
+      const r = await renderKit(dir, { ...opts, onProgress: (message, done, total) => update({ stage: "render", progress: done / total, message }) });
+      return {
+        blueprintId: "",
+        blueprintRevision: 0,
+        path: r.path,
+        durationSec: r.durationSec,
+        width: r.width,
+        height: r.height,
+        bytes: r.bytes,
+        voiceover: null,
+        generatedClips: 0,
+        segments: r.segments.map((s) => ({ id: s.id, picture: s.picture, audio: s.audio })),
+        warnings: r.warnings,
+      };
+    }, { id });
+  }
+
+  /** Script or transcript → B-roll (options to choose from, or pulled files), as a background job. */
+  startBroll(req: BrollRequest, opts: { allowLocalFiles: boolean }): RenderJob {
+    return this.jobs.start("broll", async (_job, update) => {
+      const broll = await brollPipeline(this, req, { allowLocalFiles: opts.allowLocalFiles, update });
+      update({ broll, blueprintId: broll.blueprintId });
+      return undefined;
+    });
+  }
+
+  brollNow(req: BrollRequest, onProgress?: (m: string) => void): Promise<BrollResult> {
+    return brollPipeline(this, req, { allowLocalFiles: true, update: (p) => p.message && onProgress?.(p.message) });
+  }
+
   /** Synchronous variants for the CLI. */
   renderNow(blueprintId: string, req: RenderRequest, opts: { allowLocalFiles: boolean; outputPath: string; onProgress?: (m: string) => void }) {
     return renderPipeline(this, blueprintId, req, {
@@ -172,6 +223,10 @@ export class ArchitectService {
     } catch (err) {
       if (err instanceof MediaError) throw new ServiceError(err.message, err.code === "NOT_FOUND" ? 404 : 400, err.code);
       if (err instanceof VideoInputError) throw new ServiceError(err.message, 400, "INVALID_MEDIA");
+      if (err instanceof ClipError || err instanceof YtDlpError) {
+        const status = err.code === "NOT_FOUND" ? 404 : err.code === "INVALID_INPUT" ? 400 : err.code === "PULL_FAILED" ? 502 : 503;
+        throw new ServiceError(err.message, status, err.code);
+      }
       throw err;
     }
   }
@@ -411,7 +466,7 @@ export class ArchitectService {
 
   private settings(input?: ProductionSettingsInput) {
     try {
-      return resolveSettings(ProductionSettingsSchema.parse(input ?? {}));
+      return resolveSettings(input);
     } catch (err) {
       throw new ServiceError(err instanceof Error ? err.message : String(err), 400, "INVALID_SETTINGS");
     }
