@@ -670,7 +670,7 @@ export class ClipFinder {
       const length = probe?.durationSec ?? null;
       if (probe && !probe.hasVideo) throw new ClipError("That link has no picture in it.", "PULL_FAILED");
       if (probe && !probe.isImage && !trimmed && length !== null) {
-        if (measure) start = pastIntro(length, want ?? 15);
+        if (measure) start = await pastStill(file, pastIntro(length, want ?? 15), length, want ?? 15);
         if (start > 0 && start >= length - 0.2) throw new ClipError(`startSec ${start} is past the end of the clip (${length.toFixed(1)}s).`, "INVALID_INPUT");
         const take = want ?? (length - start > 60 ? 15 : undefined);
         if (start > 0 || (take !== undefined && length - start > take + 0.1)) file = await cut(file, cleanup, start, take);
@@ -784,6 +784,17 @@ async function downloadFitting(urls: string[]) {
 function prune(dir: string, keep: number) {
   const files = fs.readdirSync(dir).map((f) => ({ f: path.join(dir, f), t: fs.statSync(path.join(dir, f)).mtimeMs }));
   for (const { f } of files.sort((a, b) => b.t - a.t).slice(keep)) fs.rmSync(f, { force: true });
+}
+
+/** If the picture stands still at `start` (a title slate), moves on to where it starts moving. */
+async function pastStill(file: string, start: number, total: number, want: number): Promise<number> {
+  const log = await runFfmpeg(["-t", "40", "-i", file, "-an", "-vf", "fps=8,scale=160:-2,freezedetect=n=0.003:d=1", "-f", "null", "-"]).catch(() => "");
+  const from = [...log.matchAll(/freeze_start: ([\d.]+)/g)].map((m) => Number(m[1]));
+  const to = [...log.matchAll(/freeze_end: ([\d.]+)/g)].map((m) => Number(m[1]));
+  const i = from.findIndex((f, n) => f <= start + 0.5 && (to[n] ?? 0) > start);
+  if (i < 0) return start;
+  const moving = Math.round((to[i] + 0.3) * 10) / 10;
+  return total - moving >= Math.min(want, 2) ? moving : start;
 }
 
 async function cut(file: string, dir: string, start: number, take: number | undefined): Promise<string> {

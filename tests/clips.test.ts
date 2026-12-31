@@ -225,6 +225,21 @@ media("pulling and looking", () => {
     for (const k of keys) expect(k.durationSec).toBeCloseTo(3, 0);
   });
 
+  it("starts after a still title slate", async () => {
+    const slate = path.join(tmp, "slate.mp4");
+    spawnSync(ff!.path, ["-y", "-f", "lavfi", "-i", "color=c=navy:s=270x480:r=30:d=8", "-f", "lavfi", "-i", "testsrc2=s=270x480:r=30:d=8", "-filter_complex", "[0][1]concat=n=2:v=1", "-c:v", ff!.h264 ? "libx264" : "mpeg4", "-pix_fmt", "yuv420p", slate]);
+    vi.stubGlobal("fetch", (async (u: RequestInfo | URL, i?: RequestInit) => (/-hd\.mp4$/.test(String(u)) ? new Response(fs.readFileSync(slate), { headers: { "content-type": "video/mp4" } }) : fakeFetch(u, i))) as typeof fetch);
+    try {
+      const { clips, store } = setup();
+      const rec = await clips.pull({ ref: "pexels:9", durationSec: 3, skipIntro: { knownDurationSec: null } }, true);
+      const log = spawnSync(ff!.path, ["-i", store.filePath(rec.id)!, "-vf", "freezedetect=n=0.003:d=1", "-f", "null", "-"], { encoding: "utf8" }).stderr;
+      expect(log).not.toMatch(/freeze_start/);
+      expect(rec.durationSec).toBeCloseTo(3, 0);
+    } finally {
+      vi.stubGlobal("fetch", fakeFetch);
+    }
+  });
+
   it("waits when told to slow down, and falls back to a smaller file when the best is too big", async () => {
     let asked = 0;
     const nasa = { href: "https://images-assets.nasa.gov/video/X/collection.json", data: [{ nasa_id: "X", title: "Rocket launch", media_type: "video", center: "KSC" }] };
