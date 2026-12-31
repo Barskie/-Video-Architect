@@ -50,6 +50,8 @@ export interface ClipCandidate {
 /** A candidate plus where its file is (sources that serve files directly). */
 interface Resolved extends ClipCandidate {
   file: string;
+  /** Smaller versions, for when the best one is over the size limit. */
+  smaller?: string[];
 }
 
 export interface FindRequest {
@@ -103,12 +105,19 @@ const TIMEOUT = 20_000;
 async function getJson<T>(f: typeof fetch, url: string, label: string, headers: Record<string, string> = {}): Promise<T> {
   let res: Response;
   try {
-    res = await f(url, { headers: { "User-Agent": UA, Accept: "application/json", ...headers }, signal: AbortSignal.timeout(TIMEOUT) });
+    const ask = () => f(url, { headers: { "User-Agent": UA, Accept: "application/json", ...headers }, signal: AbortSignal.timeout(TIMEOUT) });
+    res = await ask();
+    // Told to slow down: wait as long as it asks (briefly), then try once more.
+    const wait = Number(res.headers.get("retry-after"));
+    if (res.status === 429 && wait > 0 && wait <= 5) {
+      await new Promise((r) => setTimeout(r, wait * 1000 + 250));
+      res = await ask();
+    }
   } catch (err) {
     throw new ClipError(`${label} could not be reached (${err instanceof Error ? err.message : err}).`, "PULL_FAILED");
   }
   if (res.status === 401 || res.status === 403) throw new ClipError(`${label} refused the request (HTTP ${res.status}). Check the API key.`, "CLIP_SOURCE_UNAVAILABLE");
-  if (res.status === 429) throw new ClipError(`${label} rate limit reached. Try again later or use another source.`, "PULL_FAILED");
+  if (res.status === 429) throw new ClipError(`${label} is limiting requests from this address (common on cloud servers). Try later, from your own computer, or use another source.`, "PULL_FAILED");
   if (!res.ok) throw new ClipError(`${label} answered HTTP ${res.status}.`, "PULL_FAILED");
   return (await res.json()) as T;
 }
@@ -356,12 +365,12 @@ function fromNasa(it: NasaItem): Resolved | null {
   };
 }
 
-async function nasaFile(api: Api, collection: string, kind: "video" | "image"): Promise<string> {
+async function nasaFiles(api: Api, collection: string, kind: "video" | "image"): Promise<string[]> {
   const files = (await getJson<string[]>(api.fetch, collection, "NASA")).map(https);
-  const pick = (re: RegExp) => files.find((f) => re.test(f));
-  const file = kind === "video" ? pick(/~large\.mp4$/i) ?? pick(/~medium\.mp4$/i) ?? pick(/~orig\.mp4$/i) ?? pick(/\.mp4$/i) : pick(/~large\.jpg$/i) ?? pick(/~orig\.(jpg|png)$/i) ?? pick(/\.(jpg|png)$/i);
-  if (!file) throw new ClipError("NASA lists no usable file for this item.", "NOT_FOUND");
-  return file;
+  const order = kind === "video" ? [/~large\.mp4$/i, /~medium\.mp4$/i, /~orig\.mp4$/i, /~small\.mp4$/i, /~mobile\.mp4$/i, /\.mp4$/i] : [/~large\.jpg$/i, /~orig\.(jpg|png)$/i, /\.(jpg|png)$/i];
+  const found = [...new Set(order.map((re) => files.find((f) => re.test(f))).filter((f): f is string => Boolean(f)))];
+  if (!found.length) throw new ClipError("NASA lists no usable file for this item.", "NOT_FOUND");
+  return found;
 }
 
 function fromYouTube(v: WebVideoInfo, cc: boolean): ClipCandidate {
@@ -460,7 +469,10 @@ async function lookup(source: ClipSource, id: string, api: Api): Promise<Resolve
     case "nasa": {
       const r = await getJson<{ collection: { items: NasaItem[] } }>(api.fetch, `https://images-api.nasa.gov/search?nasa_id=${encodeURIComponent(id)}`, "NASA");
       hit = r.collection.items[0] && fromNasa(r.collection.items[0]);
-      if (hit) hit.file = await nasaFile(api, hit.file, hit.kind);
+      if (hit) {
+        const [file, ...smaller] = await nasaFiles(api, hit.file, hit.kind);
+        Object.assign(hit, { file, smaller });
+      }
       break;
     }
     default:
@@ -477,7 +489,12 @@ export interface PullRequest {
   ref: string;
   startSec?: number;
   durationSec?: number;
+  /** Automatic picks: start past the opening seconds, which are often a title slate, logo or fade-in. */
+  skipIntro?: { knownDurationSec: number | null };
 }
+
+/** Where to start when skipping an intro: a third of the way in, at most 20 seconds. */
+const pastIntro = (total: number, want: number) => (total - want > 3 ? Math.min(20, Math.floor((total - want) / 3)) : 0);
 
 export interface LookResult {
   /** JPEG contact sheet. */
@@ -604,11 +621,13 @@ export class ClipFinder {
 
   /** Downloads (a section of) a clip into the media library, with its credit. */
   async pull(input: PullRequest, trusted: boolean): Promise<MediaRecord> {
-    const start = Math.max(0, input.startSec ?? 0);
     const want = input.durationSec;
+    const known = input.skipIntro?.knownDurationSec;
+    let start = Math.max(0, input.startSec ?? (known ? pastIntro(known, want ?? 15) : 0));
     if (want !== undefined && !(want > 0 && want <= 600)) throw new ClipError("durationSec must be between 0 and 600.", "INVALID_INPUT");
     const target = this.parse(input.ref);
-    const key = `${input.ref.trim()}#${start}+${want ?? ""}`;
+    const measure = Boolean(input.skipIntro) && !known && input.startSec === undefined;
+    const key = `${input.ref.trim()}#${measure ? "auto" : start}+${want ?? ""}`;
     const cached = this.media.list().find((r) => r.sourceKey === key);
     if (cached) return cached;
 
@@ -642,7 +661,7 @@ export class ClipFinder {
       credit = c
         ? { title: c.title, author: c.author, source: c.source, page: c.page, license: c.license, licenseUrl: c.licenseUrl, rights: c.rights }
         : { title, author: null, source: new URL(url).hostname, page: url, license: "Unknown", rights: "check" };
-      const dl = await downloadVideo(url);
+      const dl = await downloadFitting([url, ...(c?.smaller ?? [])]);
       file = dl.path;
       cleanup = path.dirname(dl.path);
     }
@@ -651,6 +670,7 @@ export class ClipFinder {
       const length = probe?.durationSec ?? null;
       if (probe && !probe.hasVideo) throw new ClipError("That link has no picture in it.", "PULL_FAILED");
       if (probe && !probe.isImage && !trimmed && length !== null) {
+        if (measure) start = pastIntro(length, want ?? 15);
         if (start > 0 && start >= length - 0.2) throw new ClipError(`startSec ${start} is past the end of the clip (${length.toFixed(1)}s).`, "INVALID_INPUT");
         const take = want ?? (length - start > 60 ? 15 : undefined);
         if (start > 0 || (take !== undefined && length - start > take + 0.1)) file = await cut(file, cleanup, start, take);
@@ -695,7 +715,8 @@ export class ClipFinder {
           } else {
             const c = "url" in target ? null : await lookup(target.source, target.id, this.api);
             title = c?.title;
-            const dl = await downloadVideo(c?.file ?? (target as { url: string }).url);
+            // The smallest version is plenty for a preview.
+            const dl = await downloadFitting(c ? [...(c.smaller ?? []).filter((f) => !/~orig\./.test(f)).reverse(), c.file] : [(target as { url: string }).url]);
             cleanup = path.dirname(dl.path);
             got = dl.path;
           }
@@ -745,6 +766,18 @@ export class ClipFinder {
 function publicCandidate(c: ClipCandidate & { file?: string }): ClipCandidate {
   const { file: _file, ...rest } = c;
   return rest;
+}
+
+/** Downloads the first version that is within the size limit. */
+async function downloadFitting(urls: string[]) {
+  for (const [i, url] of urls.entries()) {
+    try {
+      return await downloadVideo(url);
+    } catch (err) {
+      if (i === urls.length - 1 || !/larger than|exceeded/.test(String(err))) throw err;
+    }
+  }
+  throw new ClipError("No file to download.", "NOT_FOUND");
 }
 
 /** Keeps a preview cache to its newest `keep` files. */

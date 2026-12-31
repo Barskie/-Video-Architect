@@ -218,6 +218,32 @@ media("pulling and looking", () => {
     await expect(clips.pull({ ref: "pexels:2", startSec: 99 }, true)).rejects.toThrow(/past the end/);
   });
 
+  it("skips the intro on automatic picks, even when the source doesn't say how long the clip is", async () => {
+    const { clips } = setup();
+    const keys = await Promise.all([clips.pull({ ref: "pexels:2", durationSec: 3, skipIntro: { knownDurationSec: null } }, true), clips.pull({ ref: "pexels:3", durationSec: 3, skipIntro: { knownDurationSec: 12 } }, true)]);
+    expect(keys.map((k) => k.sourceKey)).toEqual(["pexels:2#auto+3", "pexels:3#3+3"]);
+    for (const k of keys) expect(k.durationSec).toBeCloseTo(3, 0);
+  });
+
+  it("waits when told to slow down, and falls back to a smaller file when the best is too big", async () => {
+    let asked = 0;
+    const nasa = { href: "https://images-assets.nasa.gov/video/X/collection.json", data: [{ nasa_id: "X", title: "Rocket launch", media_type: "video", center: "KSC" }] };
+    const f = (async (u: RequestInfo | URL) => {
+      if (String(u).includes("search")) return asked++ ? json({ collection: { items: [nasa] } }) : new Response("slow down", { status: 429, headers: { "retry-after": "1" } });
+      return json(["http://images-assets.nasa.gov/video/X/X~large.mp4", "http://images-assets.nasa.gov/video/X/X~medium.mp4"]);
+    }) as typeof fetch;
+    vi.stubGlobal("fetch", (async (u: RequestInfo | URL, i?: RequestInit) =>
+      String(u).endsWith("~large.mp4") ? new Response("x", { headers: { "content-length": String(9e9), "content-type": "video/mp4" } }) : fakeFetch(u, i)) as typeof fetch);
+    try {
+      const { store } = setup();
+      const rec = await new ClipFinder(store, { fetch: f, env }).pull({ ref: "nasa:X", durationSec: 2 }, true);
+      expect(rec.credit).toMatchObject({ author: "NASA/KSC", rights: "free" });
+      expect(urls).toContain("https://images-assets.nasa.gov/video/X/X~medium.mp4");
+    } finally {
+      vi.stubGlobal("fetch", fakeFetch);
+    }
+  });
+
   it("pulls only the asked section of a YouTube video, 15 s by default", async () => {
     const { clips } = setup();
     const rec = await clips.pull({ ref: "youtube:dQw4w9WgXcQ", startSec: 42.5, durationSec: 4 }, true);

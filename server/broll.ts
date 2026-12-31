@@ -174,8 +174,7 @@ export async function brollPipeline(service: ArchitectService, input: BrollReque
         if (taken.has(c.ref)) continue;
         taken.add(c.ref);
         try {
-          const spare = (c.durationSec ?? 0) - need.durationSec;
-          const rec = await service.clips.pull({ ref: c.ref, startSec: spare > 3 ? Math.min(20, Math.floor(spare / 3)) : 0, durationSec: Math.ceil(need.durationSec + 1) }, ctx.allowLocalFiles);
+          const rec = await service.clips.pull({ ref: c.ref, skipIntro: { knownDurationSec: c.durationSec }, durationSec: Math.ceil(need.durationSec + 1) }, ctx.allowLocalFiles);
           const file = dir ? service.media.copyTo(rec.id, dir, `${String(i + 1).padStart(3, "0")}-${slug(found.query ?? base.query)}`) : undefined;
           return { ...base, query: found.query ?? base.query, clip: { mediaId: rec.id, ...(file ? { file } : {}), title: c.title, ref: c.ref, durationSec: rec.durationSec, credit: rec.credit } };
         } catch (err) {

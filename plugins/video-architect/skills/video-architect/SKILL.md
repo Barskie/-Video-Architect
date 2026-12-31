@@ -48,6 +48,9 @@ script, blueprint or render is needed.
 saves the clips plus `broll.json` (when each one goes in) and `credits.md`. Lay them over the user's existing edit at
 those times.
 
+Automatic picks (`mode: "pull"`, `findBroll`) are a first draft: they match words, not pictures. Check each one with
+`look_at_clip` and swap any that show a title slate, a logo or the wrong thing.
+
 CLI: `clips find "crowded subway"`, `clips look <ref> -o sheet.jpg` (then open the picture), `clips pull <ref> --start 12
 --duration 4 -o ./broll`, `broll transcript.srt -o ./broll`.
 

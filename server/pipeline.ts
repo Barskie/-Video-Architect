@@ -157,9 +157,7 @@ export async function renderPipeline(
           if (exclude.has(hit.clip.ref)) continue; // another shot just took it
           exclude.add(hit.clip.ref);
           try {
-            // Skip the first moments of longer clips: they are often a fade-in or a logo.
-            const spare = (hit.clip.durationSec ?? 0) - seg.durationSec;
-            const rec = await service.clips.pull({ ref: hit.clip.ref, startSec: spare > 3 ? Math.min(20, Math.floor(spare / 3)) : 0, durationSec: Math.ceil(seg.durationSec + 1) }, ctx.allowLocalFiles);
+            const rec = await service.clips.pull({ ref: hit.clip.ref, skipIntro: { knownDurationSec: hit.clip.durationSec }, durationSec: Math.ceil(seg.durationSec + 1) }, ctx.allowLocalFiles);
             foundClips.push({ segmentId: seg.id, ref: hit.clip.ref, title: hit.clip.title, rights: hit.clip.rights });
             return { op: "update", segmentId: seg.id, patch: { media: rec.id } } as SegmentOperation;
           } catch (err) {

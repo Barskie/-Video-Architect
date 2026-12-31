@@ -26,6 +26,7 @@ import { KEY_INFO, KEY_NAMES, keysFile, readHidden, savedKeyNames, writeKeys } f
 import { renderKit } from "./kit";
 import { MEDIA_EXTENSIONS, isMediaId, kindFromName } from "./media";
 import type { RenderRequest } from "./pipeline";
+import { relaunchBehindProxy } from "./proxy";
 import { findFont } from "./render";
 import { processInbox } from "./inbox";
 import { summarize } from "./mcp";
@@ -127,6 +128,7 @@ function out(data: unknown) {
 }
 
 async function main() {
+  if (relaunchBehindProxy()) return;
   const { values: f, positionals } = parseArgs({
     allowPositionals: true,
     options: {
